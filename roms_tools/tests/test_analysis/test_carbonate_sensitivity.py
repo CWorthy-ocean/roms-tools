@@ -1,5 +1,8 @@
 import logging
 import shutil
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -423,6 +426,38 @@ def test_cells_split_into_blocks(monkeypatch, get_test_data_path):
         get_test_data_path("eta_beta_iceland"), decode_timedelta=False
     )
     xr.testing.assert_allclose(cs.ds, expected_ds, rtol=1.0e-12)
+
+
+def test_pyco2sys_calls_are_serialized(monkeypatch):
+    """PyCO2SYS is not thread-safe, so calls from several threads, as dask's
+    threaded scheduler makes them, must not overlap.
+    """
+    active = peak = 0
+    count_lock = threading.Lock()
+
+    def fake_sys(**kwargs):
+        nonlocal active, peak
+        with count_lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.05)  # long enough for the other threads to arrive
+        with count_lock:
+            active -= 1
+        ones = np.ones_like(kwargs["par1"])
+        return dict.fromkeys(("isocapnic_quotient", "dic", "HCO3", "CO3", "CO2"), ones)
+
+    monkeypatch.setattr(carbonate_sensitivity.pyco2, "sys", fake_sys)
+    cells = np.ones(10)
+    args = [value * cells for value in (2300.0, 2050.0, 35.0, 10.0, 1.0, 5.0)]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [
+            pool.submit(carbonate_sensitivity._pyco2_beta_eta, *args) for _ in range(4)
+        ]
+        for future in futures:
+            future.result()
+
+    assert peak == 1
 
 
 def test_zero_on_land_positive_on_water(eta_beta_iceland):

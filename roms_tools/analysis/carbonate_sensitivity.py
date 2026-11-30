@@ -1,5 +1,6 @@
 import logging
 import re
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -20,6 +21,9 @@ RHO_FACTOR = 1000.0 / 1025.0  # mmol/m3 -> µmol/kg
 MAX_CELLS_PER_CALL = 150000
 # Bounds of each averaging window, in averaged ROMS output (ucla-roms >= 0.16.0)
 AVG_WINDOW_VARS = ("avg_begin_time", "avg_end_time")
+# PyCO2SYS 1.8 is not thread-safe: concurrent calls, as dask's threaded scheduler
+# makes when it computes several records at once, run away in memory
+_PYCO2SYS_LOCK = threading.Lock()
 
 
 def _pyco2_beta_eta(
@@ -31,17 +35,18 @@ def _pyco2_beta_eta(
     sio3: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Beta and eta from PyCO2SYS for 1-D arrays of cells, 0 where the solve fails."""
-    csys = pyco2.sys(
-        par1=alk * RHO_FACTOR,
-        par2=dic * RHO_FACTOR,
-        par1_type=1,
-        par2_type=2,
-        salinity=salt,
-        temperature=temp,
-        total_silicate=np.clip(sio3, 0, None) * RHO_FACTOR,
-        total_phosphate=np.clip(po4, 0, None) * RHO_FACTOR,
-        opt_buffers_mode=2,
-    )
+    with _PYCO2SYS_LOCK:
+        csys = pyco2.sys(
+            par1=alk * RHO_FACTOR,
+            par2=dic * RHO_FACTOR,
+            par1_type=1,
+            par2_type=2,
+            salinity=salt,
+            temperature=temp,
+            total_silicate=np.clip(sio3, 0, None) * RHO_FACTOR,
+            total_phosphate=np.clip(po4, 0, None) * RHO_FACTOR,
+            opt_buffers_mode=2,
+        )
     iso_q = csys["isocapnic_quotient"]
     beta = (csys["dic"] - (csys["HCO3"] + 2.0 * csys["CO3"]) / iso_q) / csys["CO2"]
     eta = 1.0 / iso_q
@@ -119,10 +124,9 @@ class CarbonateSensitivity:
 
     For long runs, pass ``use_dask=True``. ``ds`` is then lazy, and `save`
     computes eta and beta one record at a time as it writes each month, so
-    memory use does not grow with the length of the run. PyCO2SYS is not safe
-    under dask's default threaded scheduler, so to compute part of ``ds``
-    yourself, for example to plot it, do it inside
-    ``dask.config.set(scheduler="synchronous")``.
+    memory use does not grow with the length of the run. PyCO2SYS is not
+    thread-safe, so its calls are serialized: computing ``ds`` yourself, for
+    example to plot it, is safe under any dask scheduler.
 
     With averaged output, eta and beta are computed from the window-mean state.
     The result approximates the averaged ``_cdrgas`` records that ucla-roms

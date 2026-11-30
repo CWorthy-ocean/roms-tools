@@ -392,6 +392,53 @@ def test_below_floors_are_zero(his_ds, bgc_ds, grid, tmp_path, source, var, valu
         assert (cs.ds[name] == 0).all(), name
 
 
+# Beta and eta from ucla-roms' own routine, compute_surface_beta_eta in
+# src/carbonate_sensitivity.F90 (main at dc325177, 2026-11-30), run on each case.
+# PyCO2SYS differs from it by at most 1.5e-4 relative on these cases.
+@pytest.mark.parametrize(
+    "temp, salt, alk, dic, po4, sio3, beta, eta",
+    [
+        pytest.param(
+            25.0, 36.0, 2350.0, 2050.0, 0.2, 2.0, 17.479636, 0.816881, id="subtropical"
+        ),
+        pytest.param(
+            15.0, 35.0, 2300.0, 2100.0, 0.8, 5.0, 10.353590, 0.864470, id="temperate"
+        ),
+        pytest.param(
+            5.0, 34.0, 2290.0, 2150.0, 1.2, 10.0, 6.842242, 0.896302, id="subpolar"
+        ),
+        pytest.param(
+            -1.5, 33.0, 2280.0, 2180.0, 1.8, 40.0, 4.826575, 0.917480, id="polar"
+        ),
+        pytest.param(
+            18.0, 20.0, 1800.0, 1700.0, 0.5, 15.0, 6.465262, 0.901003, id="brackish"
+        ),
+    ],
+)
+def test_matches_ucla_roms_fortran(
+    his_ds, bgc_ds, grid, tmp_path, temp, salt, alk, dic, po4, sio3, beta, eta
+):
+    """Beta and eta agree with the values ucla-roms computes online."""
+    values = {"temp": temp, "salt": salt, "ALK_ALT_CO2": alk, "DIC_ALT_CO2": dic}
+    values |= {"PO4": po4, "SiO3": sio3}
+    for var, value in values.items():
+        ds = his_ds if var in his_ds else bgc_ds
+        ds[var] = xr.full_like(ds[var], value)
+    his_ds.to_netcdf(tmp_path / "his.nc")
+    bgc_ds.to_netcdf(tmp_path / "bgc.nc")
+
+    cs = CarbonateSensitivity(
+        his_path=tmp_path / "his.nc", bgc_path=tmp_path / "bgc.nc", grid=grid
+    )
+
+    water = (grid.ds.mask_rho == 1).values
+    assert water.any()
+    for name, expected in (("ddic_dco2", beta), ("ddic_dalk", eta)):
+        np.testing.assert_allclose(
+            cs.ds[name].values[:, water], expected, rtol=1e-3, err_msg=name
+        )
+
+
 def test_dask_ds_is_lazy_and_saves_same_files(his_ds, bgc_ds, grid, tmp_path):
     """With use_dask=True, ds stays lazy, one record per chunk, until save."""
     his_ds.to_netcdf(tmp_path / "his.nc")

@@ -54,6 +54,9 @@ DT = 3600.0
 AVG_BEGIN = np.array([0.0, 86400.0])
 AVG_END = AVG_BEGIN + 86400.0
 AVG_HIS_TIME = 0.5 * (AVG_BEGIN + AVG_END + DT)  # mean of the window's step times
+# Records of the eta and beta output: the initial conditions at the start, one per
+# window at its middle, and the last window again at the end of the run
+AVG_OUTPUT_TIME = np.array([AVG_BEGIN[0], *(0.5 * (AVG_BEGIN + AVG_END)), AVG_END[-1]])
 
 
 def _as_averaged(ds, var, long_name, ocean_time):
@@ -226,9 +229,7 @@ def test_averaged_records_from_several_files(
         use_dask=use_dask,
     )
 
-    np.testing.assert_allclose(
-        eta_beta.ds["ocean_time"].values, [AVG_BEGIN[0], *AVG_END]
-    )
+    np.testing.assert_allclose(eta_beta.ds["ocean_time"].values, AVG_OUTPUT_TIME)
 
 
 @pytest.mark.parametrize("roms_tools_layout", [True, False])
@@ -237,8 +238,9 @@ def test_initial_conditions_are_first_record(
 ):
     """The initial conditions record comes first, from a roms-tools initial
     conditions file (``ocean_time`` dimension) or a ROMS restart file (``time``
-    dimension). The averaged records are stamped at the window end, like the
-    bgc records, not at the his stamps near the window middle.
+    dimension). The averaged records are stamped at their window middles, not at
+    the his stamps (half a step later) or the bgc stamps (the window end), and
+    the last window is repeated at the end of the run.
     """
     if roms_tools_layout:
         ic_ds = ic_ds.set_coords("ocean_time").swap_dims({"time": "ocean_time"})
@@ -253,32 +255,64 @@ def test_initial_conditions_are_first_record(
         grid=grid,
     )
 
-    expected = np.concatenate([AVG_BEGIN[:1], AVG_END])
-    np.testing.assert_allclose(eta_beta.ds["ocean_time"].values, expected)
-    np.testing.assert_allclose(eta_beta.ds["ddic_dco2_time"].values, expected / 86400.0)
+    np.testing.assert_allclose(eta_beta.ds["ocean_time"].values, AVG_OUTPUT_TIME)
+    np.testing.assert_allclose(
+        eta_beta.ds["ddic_dco2_time"].values, AVG_OUTPUT_TIME / 86400.0
+    )
+
+
+def test_last_window_repeated_at_run_end(avg_his_ds, avg_bgc_ds, ic_ds, grid, tmp_path):
+    """The record at the end of the run holds the last window's values, so the
+    forcing covers the run's last half window (ROMS needs a record at or after
+    each model time).
+    """
+    temp = avg_his_ds["temp"].values.copy()
+    temp[-1] = 12.0  # make the last window differ from the one before it
+    avg_his_ds["temp"] = (avg_his_ds["temp"].dims, temp, avg_his_ds["temp"].attrs)
+    avg_his_ds.to_netcdf(tmp_path / "his.nc")
+    avg_bgc_ds.to_netcdf(tmp_path / "bgc.nc")
+    ic_ds.to_netcdf(tmp_path / "ic.nc")
+
+    eta_beta = CarbonateSensitivity(
+        his_path=tmp_path / "his.nc",
+        bgc_path=tmp_path / "bgc.nc",
+        ic_path=tmp_path / "ic.nc",
+        grid=grid,
+    )
+
+    for ds in (eta_beta.ds_surface_control, eta_beta.ds):
+        fields = ds[[v for v in ds.data_vars if not v.endswith("time")]]
+        xr.testing.assert_identical(
+            fields.isel(time=-1).reset_coords(drop=True),
+            fields.isel(time=-2).reset_coords(drop=True),
+        )
+    assert (eta_beta.ds_surface_control.temp.isel(time=-1) == 12.0).all()
 
 
 @pytest.mark.parametrize(
-    "ic_time, warns",
-    [(0.0, False), (43200.0, False), (-86400.0, True)],
+    "ic_time, context",
+    [
+        (0.0, nullcontext()),
+        # At the first window's middle, and a day before the run
+        (43200.0, pytest.raises(ValueError, match="first averaging window begins")),
+        (-86400.0, pytest.raises(ValueError, match="first averaging window begins")),
+    ],
 )
-def test_initial_conditions_time_step_warning(
-    avg_his_ds, avg_bgc_ds, ic_ds, grid, tmp_path, caplog, ic_time, warns
+def test_initial_conditions_must_start_the_first_window(
+    avg_his_ds, avg_bgc_ds, ic_ds, grid, tmp_path, ic_time, context
 ):
     ic_ds["ocean_time"] = xr.full_like(ic_ds.ocean_time, ic_time)
     avg_his_ds.to_netcdf(tmp_path / "his.nc")
     avg_bgc_ds.to_netcdf(tmp_path / "bgc.nc")
     ic_ds.to_netcdf(tmp_path / "ic.nc")
 
-    with caplog.at_level(logging.WARNING):
+    with context:
         CarbonateSensitivity(
             his_path=tmp_path / "his.nc",
             bgc_path=tmp_path / "bgc.nc",
             ic_path=tmp_path / "ic.nc",
             grid=grid,
         )
-
-    assert ("is longer than the time between records" in caplog.text) == warns
 
 
 def test_exact_restart_uses_second_record(
@@ -296,9 +330,7 @@ def test_exact_restart_uses_second_record(
         grid=grid,
     )
 
-    np.testing.assert_allclose(
-        eta_beta.ds["ocean_time"].values, [AVG_BEGIN[0], *AVG_END]
-    )
+    np.testing.assert_allclose(eta_beta.ds["ocean_time"].values, AVG_OUTPUT_TIME)
     surface = eta_beta.ds_surface_control.isel(time=0)
     assert (surface.temp == ic_ds.temp.isel(time=0, s_rho=-1)).all()
 

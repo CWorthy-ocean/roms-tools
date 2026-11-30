@@ -1,4 +1,5 @@
 import logging
+import math
 from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
@@ -10,6 +11,7 @@ import xarray as xr
 from conftest import calculate_file_hash
 from roms_tools import Grid
 from roms_tools.plot import plot_nesting
+from roms_tools.setup.mask import add_velocity_masks
 from roms_tools.setup.nesting import (
     _check_child_outside_parent,
     _interpolate_parent,
@@ -21,6 +23,7 @@ from roms_tools.setup.nesting import (
     map_child_boundaries_onto_parent_grid_indices,
     modify_child_mask,
     modify_child_topography,
+    update_indices_if_on_parent_land,
 )
 from roms_tools.setup.topography import clip_depth
 from roms_tools.setup.utils import check_and_set_boundaries, get_boundary_coords
@@ -242,6 +245,76 @@ class TestInterpolateIndices:
                 assert (i_xi <= expected_i_xi_max).all()
 
 
+# The stencils ucla-roms interpolates from for each kind of child boundary point
+# (init_extract_data in src/extract_data.F90)
+UCLA_ROMS_STENCILS = {
+    "rho": ("coef",),
+    "u": ("coef", "coef_w", "cfu", "cfv"),
+    "v": ("coef", "coef_s", "cfu", "cfv"),
+}
+
+
+def _ucla_roms_stencil_sums(
+    parent_grid_ds: xr.Dataset, grid_location: str, i_xi, i_eta
+) -> dict[str, np.ndarray]:
+    """Weight sums of the stencils ucla-roms builds for child boundary points.
+
+    Follows `init_extract_data` and `compute_coef` in ucla-roms
+    (src/extract_data.F90) in its own Fortran index form, independently of
+    roms-tools: rmask(i, j) = mask_rho[j, i], umask(i, j) = mask_u[j, i - 1] and
+    vmask(i, j) = mask_v[j - 1, i], with cells outside the grid as land. A zero sum
+    is where ucla-roms divides by zero and writes NaN.
+    """
+
+    def fortran_mask(name, i_shift, j_shift):
+        values = parent_grid_ds[name].values
+
+        def mask(i, j):
+            jj, ii = j - j_shift, i - i_shift
+            if 0 <= jj < values.shape[0] and 0 <= ii < values.shape[1]:
+                return values[jj, ii]
+            return 0
+
+        return mask
+
+    rmask = fortran_mask("mask_rho", 0, 0)
+    umask = fortran_mask("mask_u", 1, 0)
+    vmask = fortran_mask("mask_v", 0, 1)
+
+    def compute_coef_sum(ipos, jpos, mask):
+        ip, jp = math.floor(ipos), math.floor(jpos)
+        cfx, cfy = ipos - ip, jpos - jp
+        return (
+            (1 - cfx) * (1 - cfy) * mask(ip, jp)
+            + cfx * (1 - cfy) * mask(ip + 1, jp)
+            + (1 - cfx) * cfy * mask(ip, jp + 1)
+            + cfx * cfy * mask(ip + 1, jp + 1)
+        )
+
+    sums: dict[str, list[float]] = {
+        name: [] for name in ("coef", "coef_w", "coef_s", "cfu", "cfv")
+    }
+    for x, y in zip(np.asarray(i_xi), np.asarray(i_eta), strict=True):
+        # from absolute index to rho-index
+        ipos, jpos = x + 0.5, y + 0.5
+        sums["coef"].append(compute_coef_sum(ipos, jpos, rmask))
+        sums["coef_w"].append(compute_coef_sum(ipos - 1, jpos, rmask))
+        sums["coef_s"].append(compute_coef_sum(ipos, jpos - 1, rmask))
+        # from rho-index to u-index, and from rho-index to v-index
+        sums["cfu"].append(compute_coef_sum(ipos + 0.5, jpos, umask))
+        sums["cfv"].append(compute_coef_sum(ipos, jpos + 0.5, vmask))
+    return {name: np.array(sums[name]) for name in UCLA_ROMS_STENCILS[grid_location]}
+
+
+def _parent_with_land(eta_rho: slice, xi_rho: slice) -> xr.Dataset:
+    """A 10 x 10 parent grid mask that is ocean except for one block of land."""
+    mask_rho = np.ones((10, 10), dtype=np.int32)
+    mask_rho[eta_rho, xi_rho] = 0
+    return add_velocity_masks(
+        xr.Dataset({"mask_rho": (("eta_rho", "xi_rho"), mask_rho)})
+    )
+
+
 class TestMapChildBoundaries:
     def test_update_indices_does_nothing_if_no_parent_land(self, small_grid, baby_grid):
         """Verify no change in indices when parent grid has no land at boundaries."""
@@ -281,22 +354,134 @@ class TestMapChildBoundaries:
 
         ds = map_child_boundaries_onto_parent_grid_indices(big_grid_ds, small_grid_ds)
         for direction in ["south", "east", "north", "west"]:
-            for location in ["rho", "u", "v"]:
-                if location == "rho":
-                    dim = "two"
-                    location = "r"
-                    # convert from absolute indices [-0.5, ...] to [0, ...]
-                    i_xi = ds[f"child_{direction}_{location}"].isel({dim: 0}) + 0.5
-                    i_eta = ds[f"child_{direction}_{location}"].isel({dim: 1}) + 0.5
-                    for i in range(len(i_xi)):
-                        i_eta_lower = int(np.floor(i_eta[i]))
-                        i_xi_lower = int(np.floor(i_xi[i]))
-                        mask = big_grid.ds.mask_rho.isel(
-                            eta_rho=slice(i_eta_lower, i_eta_lower + 2),
-                            xi_rho=slice(i_xi_lower, i_xi_lower + 2),
-                        )
-                        assert np.sum(mask) > 0
-                # TODO: check also u and v locations
+            for grid_location, suffix, dim in [
+                ("rho", "r", "two"),
+                ("u", "u", "three"),
+                ("v", "v", "three"),
+            ]:
+                indices = ds[f"child_{direction}_{suffix}"]
+                sums = _ucla_roms_stencil_sums(
+                    big_grid.ds,
+                    grid_location,
+                    indices.isel({dim: 0}),
+                    indices.isel({dim: 1}),
+                )
+                for name, weight_sum in sums.items():
+                    assert (weight_sum > 0).all(), (direction, grid_location, name)
+
+    @pytest.mark.parametrize(
+        "grid_location, direction, land, i_xi, i_eta, expected_i_xi, expected_i_eta, remap_stencil",
+        [
+            # Western boundary u-points: at the third and fourth points the rho
+            # stencil west of the u-point (coef_w, for the vertical remap) is all
+            # land, which left NaN u in a nested run's child boundary file.
+            (
+                "u",
+                "west",
+                (slice(4, 6), slice(3, 5)),
+                [4.3] * 5,
+                [2.8, 3.3, 3.8, 4.3, 4.8],
+                [4.3] * 5,
+                [2.8, 3.3, 3.3, 4.8, 4.8],
+                "coef_w",
+            ),
+            # The same case on southern boundary v-points, where the rho stencil
+            # south of the v-point (coef_s) is all land.
+            (
+                "v",
+                "south",
+                (slice(3, 5), slice(4, 6)),
+                [2.8, 3.3, 3.8, 4.3, 4.8],
+                [4.3] * 5,
+                [2.8, 3.3, 3.3, 4.8, 4.8],
+                [4.3] * 5,
+                "coef_s",
+            ),
+        ],
+    )
+    def test_points_with_all_land_remap_stencil_are_moved(
+        self,
+        grid_location,
+        direction,
+        land,
+        i_xi,
+        i_eta,
+        expected_i_xi,
+        expected_i_eta,
+        remap_stencil,
+    ):
+        """Points whose vertical remap stencil is all parent land are moved."""
+        parent_grid_ds = _parent_with_land(*land)
+        i_xi = xr.DataArray(i_xi, dims="point")
+        i_eta = xr.DataArray(i_eta, dims="point")
+
+        sums = _ucla_roms_stencil_sums(parent_grid_ds, grid_location, i_xi, i_eta)
+        # The u- and v-point stencils, the only ones checked before, have a wet cell
+        # at every point, but the remap stencil is all land at the middle points.
+        assert (sums["cfu"] > 0).all()
+        assert (sums["cfv"] > 0).all()
+        np.testing.assert_array_equal(
+            sums[remap_stencil] > 0, [True, True, False, False, True]
+        )
+
+        new_i_eta, new_i_xi = update_indices_if_on_parent_land(
+            i_eta.copy(), i_xi.copy(), grid_location, parent_grid_ds, direction
+        )
+
+        np.testing.assert_allclose(new_i_xi, expected_i_xi)
+        np.testing.assert_allclose(new_i_eta, expected_i_eta)
+        sums = _ucla_roms_stencil_sums(
+            parent_grid_ds, grid_location, new_i_xi, new_i_eta
+        )
+        for name, weight_sum in sums.items():
+            assert (weight_sum > 0).all(), name
+
+    def test_point_with_only_zero_weight_wet_cells_is_moved(self):
+        """A wet cell that ucla-roms weights by zero does not keep a point in place.
+
+        The last point lies exactly on parent rho column 4, so ucla-roms gives
+        column 5 zero weight, and column 4 is land at rows 2 and 3.
+        """
+        parent_grid_ds = _parent_with_land(slice(2, 4), slice(4, 5))
+        i_xi = xr.DataArray([3.5, 3.5, 3.5], dims="point")
+        i_eta = xr.DataArray([0.5, 1.0, 2.0], dims="point")
+        assert parent_grid_ds.mask_rho[2:4, 4:6].sum() > 0
+        sums = _ucla_roms_stencil_sums(parent_grid_ds, "rho", i_xi, i_eta)
+        np.testing.assert_array_equal(sums["coef"] > 0, [True, True, False])
+
+        new_i_eta, new_i_xi = update_indices_if_on_parent_land(
+            i_eta.copy(), i_xi.copy(), "rho", parent_grid_ds, "west"
+        )
+
+        np.testing.assert_allclose(new_i_xi, [3.5, 3.5, 3.5])
+        np.testing.assert_allclose(new_i_eta, [0.5, 1.0, 1.0])
+
+    def test_stencil_cells_beyond_parent_edge_count_as_land(self):
+        """A stencil reaching past the parent's western edge reads land there.
+
+        At absolute xi 0.2, the coef_w stencil of a u-point covers rho columns -1
+        and 0. Column 0 is land at rows 3 and 4, so the last point has no wet cell
+        unless the stencil wraps around to the wet eastern edge.
+        """
+        parent_grid_ds = _parent_with_land(slice(3, 5), slice(0, 1))
+        i_xi = xr.DataArray([0.2, 0.2, 0.2], dims="point")
+        i_eta = xr.DataArray([1.0, 2.0, 3.0], dims="point")
+
+        new_i_eta, new_i_xi = update_indices_if_on_parent_land(
+            i_eta.copy(), i_xi.copy(), "u", parent_grid_ds, "west"
+        )
+
+        np.testing.assert_allclose(new_i_xi, [0.2, 0.2, 0.2])
+        np.testing.assert_allclose(new_i_eta, [1.0, 2.0, 2.0])
+
+    def test_error_if_every_point_maps_onto_parent_land(self):
+        """A boundary with no valid point raises an error that names the boundary."""
+        parent_grid_ds = _parent_with_land(slice(4, 6), slice(3, 5))
+        i_xi = xr.DataArray([4.3, 4.3, 4.3], dims="point")
+        i_eta = xr.DataArray([3.6, 3.9, 4.2], dims="point")
+
+        with pytest.raises(ValueError, match="western boundary"):
+            update_indices_if_on_parent_land(i_eta, i_xi, "u", parent_grid_ds, "west")
 
     @pytest.mark.parametrize(
         "big_grid_fixture, small_grid_fixture",

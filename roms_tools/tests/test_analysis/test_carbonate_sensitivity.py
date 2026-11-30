@@ -215,6 +215,36 @@ def test_averaged_records_must_match(
         )
 
 
+@pytest.mark.parametrize(
+    "begin_shift, end_shift",
+    [
+        ([0.0, 3600.0], [0.0, 3600.0]),  # an hour's gap before the second window
+        ([0.0, -3600.0], [0.0, 0.0]),  # the second window starts an hour early
+    ],
+    ids=["gap", "overlap"],
+)
+def test_averaged_windows_must_follow_each_other(
+    avg_his_ds, avg_bgc_ds, ic_ds, grid, tmp_path, begin_shift, end_shift
+):
+    """Windows with a gap or an overlap, e.g. from restart chunks that don't
+    follow each other, would leave the records out of order or with a hole.
+    """
+    for ds in (avg_his_ds, avg_bgc_ds):
+        ds["avg_begin_time"] = ds["avg_begin_time"] + np.array(begin_shift)
+        ds["avg_end_time"] = ds["avg_end_time"] + np.array(end_shift)
+    avg_his_ds.to_netcdf(tmp_path / "his.nc")
+    avg_bgc_ds.to_netcdf(tmp_path / "bgc.nc")
+    ic_ds.to_netcdf(tmp_path / "ic.nc")
+
+    with pytest.raises(ValueError, match="no gap or overlap"):
+        CarbonateSensitivity(
+            his_path=tmp_path / "his.nc",
+            bgc_path=tmp_path / "bgc.nc",
+            ic_path=tmp_path / "ic.nc",
+            grid=grid,
+        )
+
+
 def test_averaged_records_from_several_files(
     avg_his_ds, avg_bgc_ds, ic_ds, grid, tmp_path, use_dask
 ):
@@ -394,7 +424,8 @@ def test_below_floors_are_zero(his_ds, bgc_ds, grid, tmp_path, source, var, valu
 
 # Beta and eta from ucla-roms' own routine, compute_surface_beta_eta in
 # src/carbonate_sensitivity.F90 (main at dc325177, 2026-11-30), run on each case.
-# PyCO2SYS differs from it by at most 1.5e-4 relative on these cases.
+# PyCO2SYS differs from it by at most 1.5e-4 relative on these cases; rtol=5e-4
+# leaves room for that and catches anything larger.
 @pytest.mark.parametrize(
     "temp, salt, alk, dic, po4, sio3, beta, eta",
     [
@@ -435,7 +466,7 @@ def test_matches_ucla_roms_fortran(
     assert water.any()
     for name, expected in (("ddic_dco2", beta), ("ddic_dalk", eta)):
         np.testing.assert_allclose(
-            cs.ds[name].values[:, water], expected, rtol=1e-3, err_msg=name
+            cs.ds[name].values[:, water], expected, rtol=5e-4, err_msg=name
         )
 
 
@@ -479,15 +510,17 @@ def test_pyco2sys_calls_are_serialized(monkeypatch):
     """PyCO2SYS is not thread-safe, so calls from several threads, as dask's
     threaded scheduler makes them, must not overlap.
     """
+    n_threads = 4
     active = peak = 0
     count_lock = threading.Lock()
+    start = threading.Barrier(n_threads)
 
     def fake_sys(**kwargs):
         nonlocal active, peak
         with count_lock:
             active += 1
             peak = max(peak, active)
-        time.sleep(0.05)  # long enough for the other threads to arrive
+        time.sleep(0.05)  # hold the call while the other threads arrive
         with count_lock:
             active -= 1
         ones = np.ones_like(kwargs["par1"])
@@ -497,10 +530,12 @@ def test_pyco2sys_calls_are_serialized(monkeypatch):
     cells = np.ones(10)
     args = [value * cells for value in (2300.0, 2050.0, 35.0, 10.0, 1.0, 5.0)]
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futures = [
-            pool.submit(carbonate_sensitivity._pyco2_beta_eta, *args) for _ in range(4)
-        ]
+    def call_together():
+        start.wait(timeout=10)  # release all threads at once
+        return carbonate_sensitivity._pyco2_beta_eta(*args)
+
+    with ThreadPoolExecutor(max_workers=n_threads) as pool:
+        futures = [pool.submit(call_together) for _ in range(n_threads)]
         for future in futures:
             future.result()
 

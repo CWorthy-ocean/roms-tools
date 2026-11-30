@@ -628,8 +628,8 @@ class CarbonateSensitivity:
         the records differently: a history record's ``ocean_time`` is the mean
         of the window's step times, the window midpoint plus half a time step,
         and a BGC record's is the window end. This checks that the two groups
-        have the same windows, and that each record's stamp falls within its
-        window.
+        have the same windows, that each record's stamp falls within its
+        window, and that the windows follow each other with no gap or overlap.
 
         Parameters
         ----------
@@ -641,8 +641,9 @@ class CarbonateSensitivity:
         Raises
         ------
         ValueError
-            If either group has no window bounds, or the two groups have
-            different windows, or a record is stamped outside its window.
+            If either group has no window bounds, the two groups have different
+            windows, a record is stamped outside its window, or the windows
+            leave a gap or overlap.
         """
         for source, ds in (("his", ds_his), ("bgc", ds_bgc)):
             missing = [v for v in AVG_WINDOW_VARS if v not in ds]
@@ -683,6 +684,18 @@ class CarbonateSensitivity:
                     f"its averaging window ({begin[i]}, {end[i]}] s. Each record "
                     f"must be stamped within the window it averages."
                 )
+
+        # The windows must follow each other, as in one run or a chain of
+        # restarted runs, so the records cover the run in order, with no gap
+        gap = ~np.isclose(begin[1:], end[:-1], rtol=0.0, atol=1.0)
+        if gap.any():
+            i = np.flatnonzero(gap)[0] + 1
+            raise ValueError(
+                f"Averaging window {i} begins at {begin[i]} s, but window {i - 1} "
+                f"ends at {end[i - 1]} s. The windows must follow each other with "
+                f"no gap or overlap, as in one run or a chain of restarted runs: "
+                f"check that the files cover consecutive periods, in time order."
+            )
 
     def _is_averaged(self, ds: xr.Dataset) -> bool:
         """Whether the history and BGC files hold averaged output.

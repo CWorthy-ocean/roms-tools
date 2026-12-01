@@ -215,23 +215,24 @@ def test_averaged_records_must_match(
         )
 
 
-@pytest.mark.parametrize(
-    "begin_shift, end_shift",
-    [
-        ([0.0, 3600.0], [0.0, 3600.0]),  # an hour's gap before the second window
-        ([0.0, -3600.0], [0.0, 0.0]),  # the second window starts an hour early
-    ],
-    ids=["gap", "overlap"],
-)
+def _shift_second_window(ds, shift):
+    """Move the second window, its bounds and its stamp, as a run continued from a
+    restart moves its windows when it starts ``shift`` seconds off the first's end.
+    """
+    shifts = np.array([0.0, shift])
+    for var in ("avg_begin_time", "avg_end_time", "ocean_time"):
+        ds[var] = ds[var].copy(data=ds[var].values + shifts)
+
+
+@pytest.mark.parametrize("shift", [DT, -2 * DT], ids=["gap", "two_step_overlap"])
 def test_averaged_windows_must_follow_each_other(
-    avg_his_ds, avg_bgc_ds, ic_ds, grid, tmp_path, begin_shift, end_shift
+    avg_his_ds, avg_bgc_ds, ic_ds, grid, tmp_path, shift
 ):
     """Windows with a gap or an overlap, e.g. from restart chunks that don't
     follow each other, would leave the records out of order or with a hole.
     """
     for ds in (avg_his_ds, avg_bgc_ds):
-        ds["avg_begin_time"] = ds["avg_begin_time"] + np.array(begin_shift)
-        ds["avg_end_time"] = ds["avg_end_time"] + np.array(end_shift)
+        _shift_second_window(ds, shift)
     avg_his_ds.to_netcdf(tmp_path / "his.nc")
     avg_bgc_ds.to_netcdf(tmp_path / "bgc.nc")
     ic_ds.to_netcdf(tmp_path / "ic.nc")
@@ -243,6 +244,32 @@ def test_averaged_windows_must_follow_each_other(
             ic_path=tmp_path / "ic.nc",
             grid=grid,
         )
+
+
+def test_monthly_restart_overlap_of_one_step(
+    avg_his_ds, avg_bgc_ds, ic_ds, grid, tmp_path
+):
+    """A run continued from a monthly restart of ucla-roms 0.16.0 or earlier
+    starts one model step before the month start, so its first window overlaps
+    the previous run's last window by that step. That chain is accepted.
+    """
+    for ds in (avg_his_ds, avg_bgc_ds):
+        _shift_second_window(ds, -DT)
+    avg_his_ds.to_netcdf(tmp_path / "his.nc")
+    avg_bgc_ds.to_netcdf(tmp_path / "bgc.nc")
+    ic_ds.to_netcdf(tmp_path / "ic.nc")
+
+    eta_beta = CarbonateSensitivity(
+        his_path=tmp_path / "his.nc",
+        bgc_path=tmp_path / "bgc.nc",
+        ic_path=tmp_path / "ic.nc",
+        grid=grid,
+    )
+
+    shifted = np.array([0.0, -DT])
+    middle = 0.5 * (AVG_BEGIN + AVG_END) + shifted
+    expected = [AVG_BEGIN[0], *middle, AVG_END[-1] - DT]
+    np.testing.assert_allclose(eta_beta.ds["ocean_time"].values, expected)
 
 
 def test_averaged_records_from_several_files(

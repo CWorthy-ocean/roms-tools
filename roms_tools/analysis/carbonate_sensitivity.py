@@ -629,7 +629,9 @@ class CarbonateSensitivity:
         of the window's step times, the window midpoint plus half a time step,
         and a BGC record's is the window end. This checks that the two groups
         have the same windows, that each record's stamp falls within its
-        window, and that the windows follow each other with no gap or overlap.
+        window, and that the windows follow each other with no gap or overlap,
+        apart from the one model step by which a run continued from a monthly
+        restart may begin early.
 
         Parameters
         ----------
@@ -643,7 +645,7 @@ class CarbonateSensitivity:
         ValueError
             If either group has no window bounds, the two groups have different
             windows, a record is stamped outside its window, or the windows
-            leave a gap or overlap.
+            leave a gap or overlap by anything but one model step.
         """
         for source, ds in (("his", ds_his), ("bgc", ds_bgc)):
             missing = [v for v in AVG_WINDOW_VARS if v not in ds]
@@ -686,15 +688,30 @@ class CarbonateSensitivity:
                 )
 
         # The windows must follow each other, as in one run or a chain of
-        # restarted runs, so the records cover the run in order, with no gap
-        gap = ~np.isclose(begin[1:], end[:-1], rtol=0.0, atol=1.0)
-        if gap.any():
-            i = np.flatnonzero(gap)[0] + 1
+        # restarted runs, so the records cover the run in order, with no gap.
+        # A run continued from a monthly restart of ucla-roms 0.2.0 to 0.16.0
+        # starts one model step before the month start (ucla-roms #533 moves it
+        # to the month start), so its first window may overlap the previous one
+        # by exactly that step. The step comes from the his stamp,
+        # begin + (end - begin + dt) / 2. A step as long as the window would make
+        # the overlap a repeated window, so it is not accepted.
+        overlap = end[:-1] - begin[1:]
+        step = 2.0 * ds_his["ocean_time"].values[1:] - begin[1:] - end[1:]
+        one_step = (
+            (step > 0.0)
+            & (step < end[1:] - begin[1:])
+            & np.isclose(overlap, step, rtol=0.0, atol=1.0)
+        )
+        bad = ~(np.isclose(overlap, 0.0, rtol=0.0, atol=1.0) | one_step)
+        if bad.any():
+            i = np.flatnonzero(bad)[0] + 1
             raise ValueError(
                 f"Averaging window {i} begins at {begin[i]} s, but window {i - 1} "
                 f"ends at {end[i - 1]} s. The windows must follow each other with "
-                f"no gap or overlap, as in one run or a chain of restarted runs: "
-                f"check that the files cover consecutive periods, in time order."
+                f"no gap or overlap, as in one run or a chain of restarted runs "
+                f"(a run continued from a monthly restart may begin one model "
+                f"step early): check that the files cover consecutive periods, "
+                f"in time order."
             )
 
     def _is_averaged(self, ds: xr.Dataset) -> bool:

@@ -262,8 +262,9 @@ def _ucla_roms_stencil_sums(
     Follows `init_extract_data` and `compute_coef` in ucla-roms
     (src/extract_data.F90) in its own Fortran index form, independently of
     roms-tools: rmask(i, j) = mask_rho[j, i], umask(i, j) = mask_u[j, i - 1] and
-    vmask(i, j) = mask_v[j - 1, i], with cells outside the grid as land. A zero sum
-    is where ucla-roms divides by zero and writes NaN.
+    vmask(i, j) = mask_v[j - 1, i]. A zero sum is where ucla-roms divides by zero
+    and writes NaN. Cells outside the grid count as land: ucla-roms reads its halo
+    there, which holds no parent data.
     """
 
     def fortran_mask(name, i_shift, j_shift):

@@ -1,6 +1,7 @@
 import logging
 from collections.abc import Callable
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import xarray as xr
@@ -1019,11 +1020,17 @@ def map_child_boundaries_onto_parent_grid_indices(
 # - coef_w (u-objects): rho-points west of the u-point, for the u remap thickness
 # - coef_s (v-objects): rho-points south of the v-point, for the v remap thickness
 # - cfu, cfv (u- and v-objects): u- and v-points, for both velocity components
-_COEF = ("mask_rho", 0.5, 0.5)
-_COEF_W = ("mask_rho", -0.5, 0.5)
-_COEF_S = ("mask_rho", 0.5, -0.5)
-_CFU = ("mask_u", 0.0, 0.5)
-_CFV = ("mask_v", 0.5, 0.0)
+class _Stencil(NamedTuple):
+    mask: str
+    xi_offset: float
+    eta_offset: float
+
+
+_COEF = _Stencil("mask_rho", xi_offset=0.5, eta_offset=0.5)
+_COEF_W = _Stencil("mask_rho", xi_offset=-0.5, eta_offset=0.5)
+_COEF_S = _Stencil("mask_rho", xi_offset=0.5, eta_offset=-0.5)
+_CFU = _Stencil("mask_u", xi_offset=0.0, eta_offset=0.5)
+_CFV = _Stencil("mask_v", xi_offset=0.5, eta_offset=0.0)
 _UCLA_ROMS_EXTRACTION_STENCILS = {
     "rho": (_COEF,),
     "u": (_COEF, _COEF_W, _CFU, _CFV),
@@ -1056,21 +1063,24 @@ def _stencil_weight_sum(
     np.ndarray
         The sum of the weighted mask values at each point.
     """
-    # A ring of land around the mask: stencils that reach past the grid edge
-    # (coef_w at the parent's western edge reaches rho index -1) read land
-    # instead of wrapping around to the opposite edge.
-    padded = np.pad(mask, 1, constant_values=0)
+    n_eta, n_xi = mask.shape
     eta_lower = np.floor(i_eta).astype(int)
     xi_lower = np.floor(i_xi).astype(int)
     eta_weights = (1 - (i_eta - eta_lower), i_eta - eta_lower)
     xi_weights = (1 - (i_xi - xi_lower), i_xi - xi_lower)
 
+    # A stencil can reach one cell past the parent grid: coef_w at the parent's
+    # western edge reaches rho index -1. ucla-roms reads its halo there, which holds
+    # no parent data, so such cells count as land here, rather than wrapping around
+    # to the opposite edge as plain indexing would.
     weight_sum = np.zeros(np.shape(i_eta))
     for d_eta, eta_weight in enumerate(eta_weights):
-        eta = np.clip(eta_lower + d_eta + 1, 0, padded.shape[0] - 1)
+        eta = eta_lower + d_eta
         for d_xi, xi_weight in enumerate(xi_weights):
-            xi = np.clip(xi_lower + d_xi + 1, 0, padded.shape[1] - 1)
-            weight_sum += eta_weight * xi_weight * padded[eta, xi]
+            xi = xi_lower + d_xi
+            inside = (eta >= 0) & (eta < n_eta) & (xi >= 0) & (xi < n_xi)
+            cell = mask[np.clip(eta, 0, n_eta - 1), np.clip(xi, 0, n_xi - 1)]
+            weight_sum += eta_weight * xi_weight * np.where(inside, cell, 0)
     return weight_sum
 
 
@@ -1117,13 +1127,11 @@ def update_indices_if_on_parent_land(
         If no point on the boundary has a wet parent cell in every stencil.
     """
     valid_points = np.ones(i_eta.shape, dtype=bool)
-    for mask_name, xi_offset, eta_offset in _UCLA_ROMS_EXTRACTION_STENCILS[
-        grid_location
-    ]:
+    for stencil in _UCLA_ROMS_EXTRACTION_STENCILS[grid_location]:
         weight_sum = _stencil_weight_sum(
-            parent_grid_ds[mask_name].values,
-            i_eta.values + eta_offset,
-            i_xi.values + xi_offset,
+            parent_grid_ds[stencil.mask].values,
+            i_eta.values + stencil.eta_offset,
+            i_xi.values + stencil.xi_offset,
         )
         valid_points &= weight_sum > 0
 

@@ -1,5 +1,6 @@
 import logging
 import re
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -20,6 +21,9 @@ RHO_FACTOR = 1000.0 / 1025.0  # mmol/m3 -> µmol/kg
 MAX_CELLS_PER_CALL = 150000
 # Bounds of each averaging window, in averaged ROMS output (ucla-roms >= 0.16.0)
 AVG_WINDOW_VARS = ("avg_begin_time", "avg_end_time")
+# PyCO2SYS 1.8 is not thread-safe: concurrent calls, as dask's threaded scheduler
+# makes when it computes several records at once, run away in memory
+_PYCO2SYS_LOCK = threading.Lock()
 
 
 def _pyco2_beta_eta(
@@ -31,17 +35,18 @@ def _pyco2_beta_eta(
     sio3: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Beta and eta from PyCO2SYS for 1-D arrays of cells, 0 where the solve fails."""
-    csys = pyco2.sys(
-        par1=alk * RHO_FACTOR,
-        par2=dic * RHO_FACTOR,
-        par1_type=1,
-        par2_type=2,
-        salinity=salt,
-        temperature=temp,
-        total_silicate=np.clip(sio3, 0, None) * RHO_FACTOR,
-        total_phosphate=np.clip(po4, 0, None) * RHO_FACTOR,
-        opt_buffers_mode=2,
-    )
+    with _PYCO2SYS_LOCK:
+        csys = pyco2.sys(
+            par1=alk * RHO_FACTOR,
+            par2=dic * RHO_FACTOR,
+            par1_type=1,
+            par2_type=2,
+            salinity=salt,
+            temperature=temp,
+            total_silicate=np.clip(sio3, 0, None) * RHO_FACTOR,
+            total_phosphate=np.clip(po4, 0, None) * RHO_FACTOR,
+            opt_buffers_mode=2,
+        )
     iso_q = csys["isocapnic_quotient"]
     beta = (csys["dic"] - (csys["HCO3"] + 2.0 * csys["CO3"]) / iso_q) / csys["CO2"]
     eta = 1.0 / iso_q
@@ -106,7 +111,7 @@ class CarbonateSensitivity:
     1. Loads the surface fields from the history and BGC files
        (`_get_surface_vals_control`), stored in ``ds_surface_control``. If the
        output is averaged, the initial conditions from ``ic_path`` are added as
-       the first record.
+       the first record, and the last window is repeated at the run's end.
     2. Computes eta and beta from those fields with PyCO2SYS
        (`_compute_eta_beta`), stored in ``ds``.
 
@@ -119,10 +124,9 @@ class CarbonateSensitivity:
 
     For long runs, pass ``use_dask=True``. ``ds`` is then lazy, and `save`
     computes eta and beta one record at a time as it writes each month, so
-    memory use does not grow with the length of the run. PyCO2SYS is not safe
-    under dask's default threaded scheduler, so to compute part of ``ds``
-    yourself, for example to plot it, do it inside
-    ``dask.config.set(scheduler="synchronous")``.
+    memory use does not grow with the length of the run. PyCO2SYS is not
+    thread-safe, so its calls are serialized: computing ``ds`` yourself, for
+    example to plot it, is safe under any dask scheduler.
 
     With averaged output, eta and beta are computed from the window-mean state.
     The result approximates the averaged ``_cdrgas`` records that ucla-roms
@@ -130,9 +134,11 @@ class CarbonateSensitivity:
     of ``1/beta`` and ``eta/beta`` over the window, rather than reproducing them.
     Averaged output must come from ucla-roms 0.16.0 or later, which writes the
     window bounds ``avg_begin_time`` and ``avg_end_time``. Each eta and beta
-    record is stamped at the end of its averaging window
-    (``avg_end_time``), as the BGC records are, not at the history stamp near
-    the window's middle.
+    record is stamped at the middle of its averaging window, where ROMS's
+    linear interpolation in time puts a window mean, as ucla-roms stamps its
+    averaged ``_cdrgas`` records. The records then span the run: the initial
+    conditions (``ic_path``) at its start, and a copy of the last window at its
+    end, since ROMS needs a record at or after each model time.
 
     Parameters
     ----------
@@ -146,9 +152,9 @@ class CarbonateSensitivity:
     ic_path : str | Path, optional
         Initial conditions file of the run, with the physical and BGC variables.
         Required when the history and BGC files hold averaged output, which
-        has no record at the start time. Not used with instantaneous output.
-        If the file is an exact restart (has two records), the second record
-        is used.
+        has no record at the start time, and its time must be the start of the
+        first averaging window. Not used with instantaneous output. If the file
+        is an exact restart (has two records), the second record is used.
     model_reference_date : datetime, optional
         Reference date of ROMS simulation.
     dim_names : dict[str, str], optional
@@ -232,8 +238,10 @@ class CarbonateSensitivity:
         Load his and bgc variables, only retain the variables needed for eta beta
         calculations, and reduce to the surface layer. The his and bgc records
         are checked to match (`_check_time_consistency`), and all variables are
-        merged into a single dataset. If the output is averaged, the initial
-        conditions from ``ic_path`` are added as the first record.
+        merged into a single dataset. If the output is averaged, the records are
+        stamped at their window middles, the initial conditions from ``ic_path``
+        are added as the first record, and the last window is repeated at the
+        end of the run.
 
         Returns
         -------
@@ -245,8 +253,9 @@ class CarbonateSensitivity:
         ------
         ValueError
             If the history and BGC records do not match, if the output is
-            averaged and ``ic_path`` is not given, or if the initial conditions
-            file has more than two time records.
+            averaged and ``ic_path`` is not given, if the initial conditions
+            file has more than two time records, or if its time is not the start
+            of the first averaging window.
         KeyError
             If any needed variable is not found in a file group.
         """
@@ -256,11 +265,15 @@ class CarbonateSensitivity:
         averaged = self._is_averaged(ds_his) or self._is_averaged(ds_bgc)
         self._check_time_consistency(ds_his, ds_bgc, averaged=averaged)
         if averaged:
-            # Stamp each record at its window end, as the BGC records are, not
-            # at the his stamp near the middle. Keep the his attributes, which
-            # hold the model reference date.
+            # Both groups have the same windows (`_check_averaging_windows`)
+            window_begin = ds_his["avg_begin_time"].values
+            window_end = ds_his["avg_end_time"].values
+            # Stamp each record at its window middle, where ROMS's linear
+            # interpolation in time puts a window mean, as ucla-roms stamps its
+            # averaged `_cdrgas` records. Keep the his attributes, which hold
+            # the model reference date.
             ds_his["ocean_time"] = ds_his["ocean_time"].copy(
-                data=ds_his["avg_end_time"].values
+                data=0.5 * (window_begin + window_end)
             )
         # The window bounds are only needed for the check and stamp above
         ds = self._merge(
@@ -284,10 +297,14 @@ class CarbonateSensitivity:
                 )
             # An exact restart file has two records; the second is the start time
             ds_ic = ds_ic.isel({self.dim_names["time"]: [-1]})
-            self._check_ic_time_step(ds_ic, ds)
+            self._check_ic_time(ds_ic, window_begin[0])
             # Keep the his `ocean_time` attributes, which hold the model reference date
             ds_ic["ocean_time"].attrs = ds["ocean_time"].attrs
-            ds = xr.concat([ds_ic, ds], dim=self.dim_names["time"])
+            # ROMS needs a record at or after the end of the run, half a window
+            # after the last middle stamp: repeat the last window there
+            ds_end = ds.isel({self.dim_names["time"]: [-1]})
+            ds_end["ocean_time"] = ds_end["ocean_time"].copy(data=window_end[-1:])
+            ds = xr.concat([ds_ic, ds, ds_end], dim=self.dim_names["time"])
         elif self.ic_path is not None:
             logging.warning(
                 "`ic_path` was not used: the history and BGC output is "
@@ -611,8 +628,10 @@ class CarbonateSensitivity:
         the records differently: a history record's ``ocean_time`` is the mean
         of the window's step times, the window midpoint plus half a time step,
         and a BGC record's is the window end. This checks that the two groups
-        have the same windows, and that each record's stamp falls within its
-        window.
+        have the same windows, that each record's stamp falls within its
+        window, and that the windows follow each other with no gap or overlap,
+        apart from the one model step by which a run continued from a monthly
+        restart may begin early.
 
         Parameters
         ----------
@@ -624,8 +643,9 @@ class CarbonateSensitivity:
         Raises
         ------
         ValueError
-            If either group has no window bounds, or the two groups have
-            different windows, or a record is stamped outside its window.
+            If either group has no window bounds, the two groups have different
+            windows, a record is stamped outside its window, or the windows
+            leave a gap or overlap by anything but one model step.
         """
         for source, ds in (("his", ds_his), ("bgc", ds_bgc)):
             missing = [v for v in AVG_WINDOW_VARS if v not in ds]
@@ -667,6 +687,33 @@ class CarbonateSensitivity:
                     f"must be stamped within the window it averages."
                 )
 
+        # The windows must follow each other, as in one run or a chain of
+        # restarted runs, so the records cover the run in order, with no gap.
+        # A run continued from a monthly restart of ucla-roms 0.2.0 to 0.16.0
+        # starts one model step before the month start (ucla-roms #533 moves it
+        # to the month start), so its first window may overlap the previous one
+        # by exactly that step. The step comes from the his stamp,
+        # begin + (end - begin + dt) / 2. A step as long as the window would make
+        # the overlap a repeated window, so it is not accepted.
+        overlap = end[:-1] - begin[1:]
+        step = 2.0 * ds_his["ocean_time"].values[1:] - begin[1:] - end[1:]
+        one_step = (
+            (step > 0.0)
+            & (step < end[1:] - begin[1:])
+            & np.isclose(overlap, step, rtol=0.0, atol=1.0)
+        )
+        bad = ~(np.isclose(overlap, 0.0, rtol=0.0, atol=1.0) | one_step)
+        if bad.any():
+            i = np.flatnonzero(bad)[0] + 1
+            raise ValueError(
+                f"Averaging window {i} begins at {begin[i]} s, but window {i - 1} "
+                f"ends at {end[i - 1]} s. The windows must follow each other with "
+                f"no gap or overlap, as in one run or a chain of restarted runs "
+                f"(a run continued from a monthly restart may begin one model "
+                f"step early): check that the files cover consecutive periods, "
+                f"in time order."
+            )
+
     def _is_averaged(self, ds: xr.Dataset) -> bool:
         """Whether the history and BGC files hold averaged output.
 
@@ -690,33 +737,27 @@ class CarbonateSensitivity:
             for var in ds.data_vars
         )
 
-    def _check_ic_time_step(self, ds_ic: xr.Dataset, ds: xr.Dataset) -> None:
-        """Check the time step from the initial conditions to the first record.
-
-        Logs a warning if the time from the initial conditions to the first
-        history and BGC record is longer than the time between the first two
-        records.
+    def _check_ic_time(self, ds_ic: xr.Dataset, run_start: float) -> None:
+        """Check that the initial conditions are at the start of the first window.
 
         Parameters
         ----------
         ds_ic : xr.Dataset
-            Surface dataset from the initial conditions file.
-        ds : xr.Dataset
-            Merged surface dataset from the history and BGC files.
+            Surface dataset from the initial conditions file, one record.
+        run_start : float
+            ``avg_begin_time`` of the first averaged record, in seconds.
+
+        Raises
+        ------
+        ValueError
+            If the initial conditions are not at ``run_start``, to within 1 s.
         """
-        t_ic = ds_ic["ocean_time"].values
-        t = ds["ocean_time"].values
-
-        if t.size < 2:
-            return
-
-        ic_step = t[0] - t_ic[0]
-        record_step = t[1] - t[0]
-        if ic_step > record_step and not np.isclose(ic_step, record_step):
-            logging.warning(
-                f"The time from the initial conditions to the first history and "
-                f"BGC record ({ic_step / 86400:g} days) is longer than the time "
-                f"between records ({record_step / 86400:g} days)."
+        t_ic = float(ds_ic["ocean_time"].values[0])
+        if not np.isclose(t_ic, run_start, rtol=0.0, atol=1.0):
+            raise ValueError(
+                f"The initial conditions are at {t_ic} s, but the first averaging "
+                f"window begins at {run_start} s. Pass the initial conditions or "
+                f"restart file of the run that wrote the averaged output."
             )
 
     def _merge(self, ds_his: xr.Dataset, ds_bgc: xr.Dataset) -> xr.Dataset:

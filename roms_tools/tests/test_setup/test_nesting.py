@@ -70,6 +70,23 @@ def small_grid_that_straddles180():
     )
 
 
+# Off Chile: main's land check left 13 child boundary points of this pair where
+# ucla-roms has only parent land to interpolate from.
+@pytest.fixture()
+def coastal_parent_grid():
+    return Grid(
+        nx=20, ny=20, center_lon=-73.5, center_lat=-43.0, rot=0, size_x=240, size_y=240
+    )
+
+
+@pytest.fixture()
+def coastal_child_grid(coastal_parent_grid):
+    child_grid = Grid(
+        nx=20, ny=20, center_lon=-73.4, center_lat=-42.95, rot=7, size_x=60, size_y=60
+    )
+    return align_grids(coastal_parent_grid, child_grid)
+
+
 @pytest.fixture()
 def small_grid_that_straddles0_large_lon():
     return Grid(
@@ -339,6 +356,7 @@ class TestMapChildBoundaries:
             ("big_grid", "small_grid"),
             ("big_grid_that_straddles0", "small_grid_that_straddles0"),
             ("big_grid_that_straddles180", "small_grid_that_straddles180"),
+            ("coastal_parent_grid", "coastal_child_grid"),
         ],
     )
     def test_updated_indices_map_to_wet_points(
@@ -353,8 +371,12 @@ class TestMapChildBoundaries:
             small_grid.ds.copy(), straddle=big_grid.straddle
         )
 
-        ds = map_child_boundaries_onto_parent_grid_indices(big_grid_ds, small_grid_ds)
-        for direction in ["south", "east", "north", "west"]:
+        # As in make_nesting_info, skip child boundaries that are all land.
+        boundaries = check_and_set_boundaries(None, small_grid.ds.mask_rho)
+        ds = map_child_boundaries_onto_parent_grid_indices(
+            big_grid_ds, small_grid_ds, boundaries
+        )
+        for direction in [d for d, mapped in boundaries.items() if mapped]:
             for grid_location, suffix, dim in [
                 ("rho", "r", "two"),
                 ("u", "u", "three"),

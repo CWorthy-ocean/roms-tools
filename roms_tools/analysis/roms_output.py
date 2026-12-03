@@ -605,12 +605,30 @@ class ROMSOutput(ROMSDataset):
 
             return ds
 
+        def _set_final_attrs(ds: xr.Dataset) -> xr.Dataset:
+            if "time" in ds.coords:
+                ds["time"].attrs = {"long_name": "Time"}
+            ds["lon"].attrs = {"long_name": "Longitude", "units": "Degrees East"}
+            ds["lat"].attrs = {"long_name": "Latitude", "units": "Degrees North"}
+            return ds
+
         # -------------------------------
         # Main regrid workflow
         # -------------------------------
         ds = _select_variables(var_names)
         target_coords = _prepare_horizontal_grid()
         depth_levels = _prepare_vertical_grid()
+
+        # Variables without horizontal dimensions (e.g. ocean_time, time_step)
+        # are returned unchanged
+        horizontal_dims = {"eta_rho", "xi_rho", "eta_v", "xi_u"}
+        non_horizontal = [
+            name for name in ds.data_vars if not horizontal_dims & set(ds[name].dims)
+        ]
+        passthrough = ds[non_horizontal]
+        ds = ds.drop_vars(non_horizontal)
+        if not ds.data_vars:
+            return _set_final_attrs(passthrough.assign_coords(target_coords))
 
         # Rotate velocities first
         ds = _rotate_velocities(ds)
@@ -639,6 +657,7 @@ class ROMSOutput(ROMSDataset):
         ds = lateral_regrid.apply(ds)
         layer_depth = lateral_regrid.apply(layer_depth)
         h = lateral_regrid.apply(h)
+        ds = ds.assign({name: passthrough[name] for name in non_horizontal})
 
         # Vertical regridding
         if "s_rho" in ds.dims:
@@ -656,9 +675,4 @@ class ROMSOutput(ROMSDataset):
                     ds[var].attrs = attrs
             ds = ds.assign_coords({"depth": depth_levels})
 
-        # Final attributes
-        ds["time"].attrs = {"long_name": "Time"}
-        ds["lon"].attrs = {"long_name": "Longitude", "units": "Degrees East"}
-        ds["lat"].attrs = {"long_name": "Latitude", "units": "Degrees North"}
-
-        return ds
+        return _set_final_attrs(ds)

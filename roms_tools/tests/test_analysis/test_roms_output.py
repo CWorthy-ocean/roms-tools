@@ -443,6 +443,28 @@ def test_regrid_specific_variables(roms_output_fixture, request):
     expected_vars = set([*var_names, "v"])
     assert set(ds_regridded.data_vars) == expected_vars
 
+    for name in expected_vars:
+        assert "depth" in ds_regridded[name].dims
+        assert "s_rho" not in ds_regridded[name].dims
+
+    depths = [10.0, 50.0, 100.0]
+    reference = roms_output.regrid(
+        var_names=["u", "v"], depth_levels=depths
+    )
+
+    for component in ["u", "v"]:
+        selected = roms_output.regrid(
+            var_names=[component], depth_levels=depths
+        )
+        assert set(selected.data_vars) == {"u", "v"}
+
+        for name in ["u", "v"]:
+            assert "depth" in selected[name].dims
+            assert "s_rho" not in selected[name].dims
+            xr.testing.assert_allclose(
+                selected[name], reference[name]
+            )
+
     ds_regridded = roms_output.regrid(var_names=[])
     assert isinstance(ds_regridded, xr.Dataset)
     assert "lat" in ds_regridded.coords

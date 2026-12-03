@@ -680,6 +680,4 @@ def test_regrid_preserves_non_horizontal_vertical_variable(
     assert actual.dims == expected.dims
     assert actual.dtype == expected.dtype
     assert actual.attrs == expected.attrs
-    np.testing.assert_array_equal(
-        actual.values, expected.values, strict=True
-    )
+    np.testing.assert_array_equal(actual.values, expected.values, strict=True)

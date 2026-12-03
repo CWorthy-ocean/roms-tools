@@ -1,0 +1,1 @@
+`Grid(filename=...)` places reconstructed u- and v-point longitudes correctly when neighboring rho points lie on opposite sides of the file's longitude seam, for example an antimeridian grid stored in [-180, 180). Such points were previously placed about 180 degrees away (at 0° instead of 180°); this only affects grid files that do not already contain `lon_u` and `lon_v`.

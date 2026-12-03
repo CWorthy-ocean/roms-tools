@@ -659,10 +659,15 @@ class ROMSOutput(ROMSDataset):
         h = lateral_regrid.apply(h)
         ds = ds.assign({name: passthrough[name] for name in non_horizontal})
 
-        # Vertical regridding
-        if "s_rho" in ds.dims:
+        # Vertical regridding of horizontal fields only
+        vertical_vars = [
+            var
+            for var in (var_names or ds.data_vars)
+            if var not in non_horizontal and "s_rho" in ds[var].dims
+        ]
+        if vertical_vars:
             vertical_regrid = VerticalRegrid(ds, source_dim="s_rho")
-            for var in var_names or ds.data_vars:
+            for var in vertical_vars:
                 if "s_rho" in ds[var].dims:
                     attrs = ds[var].attrs
                     regridded = vertical_regrid.apply(

@@ -648,3 +648,38 @@ def test_cdr_metrics_computes_and_plots(roms_output_with_cdr_vars):
         roms_output_with_cdr_vars.cdr_metrics()
 
     plt.close("all")
+
+
+@pytest.mark.skipif(xesmf is None, reason="xesmf required")
+@pytest.mark.parametrize(
+    "var_names",
+    [
+        ["layer_reference"],
+        ["layer_reference", "zeta"],
+        ["layer_reference", "temp"],
+    ],
+)
+def test_regrid_preserves_non_horizontal_vertical_variable(
+    roms_output_from_restart_file, var_names
+):
+    output = roms_output_from_restart_file
+    output.ds["layer_reference"] = xr.DataArray(
+        np.arange(output.ds.sizes["s_rho"], dtype=np.float64),
+        dims=("s_rho",),
+        attrs={"long_name": "Non-horizontal layer reference"},
+    )
+
+    expected = output.ds["layer_reference"].copy(deep=True)
+
+    result = output.regrid(
+        var_names=var_names,
+        depth_levels=[10.0, 50.0, 100.0],
+    )
+
+    actual = result["layer_reference"]
+    assert actual.dims == expected.dims
+    assert actual.dtype == expected.dtype
+    assert actual.attrs == expected.attrs
+    np.testing.assert_array_equal(
+        actual.values, expected.values, strict=True
+    )

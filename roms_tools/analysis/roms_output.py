@@ -572,7 +572,13 @@ class ROMSOutput(ROMSDataset):
                     dims=["depth"],
                     attrs={"long_name": "Depth", "units": "m"},
                 )
-            return dz.astype(np.float32)
+            dz = dz.astype(np.float32)
+            # Label the depth dimension with the depth values. Without this label
+            # the vertically regridded fields index "depth" by level number, and the
+            # bottom mask below would compare level numbers with ``h``.
+            if dz.ndim == 1:
+                dz = dz.assign_coords({dz.dims[0]: dz.values})
+            return dz
 
         def _rotate_velocities(ds: xr.Dataset) -> xr.Dataset:
             # Use -angle here to transform model (xi/eta) → lat-lon coordinates

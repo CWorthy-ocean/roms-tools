@@ -1,0 +1,1 @@
+`Grid(filename=...)` no longer gives a grid file without a vertical coordinate the defaults `N=100`, `theta_s=5`, `theta_b=2` and `hc=300`; pass them to make initial conditions or boundary forcing from such a grid.

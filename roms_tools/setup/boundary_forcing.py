@@ -53,7 +53,6 @@ from roms_tools.setup.utils import (
     compute_barotropic_velocity,
     cycle_to_times,
     deserialize_forcing_data,
-    drop_roms_tools_time_coords,
     forwardable_fields,
     from_yaml,
     get_boundary_coords,
@@ -1719,9 +1718,6 @@ class BoundaryForcingSource:
             dataset_list = [self.ds]
             output_filenames = [str(filepath)]
 
-        if self.convention == "rutgers":
-            dataset_list = [drop_roms_tools_time_coords(ds) for ds in dataset_list]
-
         if serialize_dask is None:
             serialize_dask = False
 
@@ -1731,6 +1727,7 @@ class BoundaryForcingSource:
             use_dask=self.use_dask,
             format=format,
             serialize_dask=serialize_dask,
+            convention=self.convention,
             # ESPER's chunks are few, large and uneven, and it prints per chunk --
             # the dask bar is misleading and collides with those prints. Cosmetic
             # only; scheduling is untouched. See save_datasets' `show_progress`.

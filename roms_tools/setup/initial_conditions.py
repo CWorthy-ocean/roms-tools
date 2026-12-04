@@ -51,7 +51,6 @@ from roms_tools.setup.utils import (
     companions_derive_from_physics_ts,
     compute_barotropic_velocity,
     deserialize_forcing_data,
-    drop_roms_tools_time_coords,
     forwardable_fields,
     from_yaml,
     get_roms_tools_version_info,
@@ -1574,9 +1573,6 @@ class InitialConditionsSource:
         dataset_list = [self.ds]
         output_filenames = [str(filepath)]
 
-        if self.convention == "rutgers":
-            dataset_list = [drop_roms_tools_time_coords(ds) for ds in dataset_list]
-
         if serialize_dask is None:
             serialize_dask = False
 
@@ -1586,6 +1582,7 @@ class InitialConditionsSource:
             use_dask=self.use_dask,
             format=format,
             serialize_dask=serialize_dask,
+            convention=self.convention,
             # ESPER's chunks are few, large and uneven, and it prints per chunk --
             # the dask bar is misleading and collides with those prints. Cosmetic
             # only; scheduling is untouched. See save_datasets' `show_progress`.
@@ -2150,14 +2147,12 @@ class InitialConditions:
             filepath = filepath.with_suffix("")
         if serialize_dask is None:
             serialize_dask = False
-        ds = self.ds
-        if self.convention == "rutgers":
-            ds = drop_roms_tools_time_coords(ds)
         return save_datasets(
-            [ds],
+            [self.ds],
             [str(filepath)],
             use_dask=self.use_dask,
             format=format,
+            convention=self.convention,
             serialize_dask=serialize_dask,
             # self.ds is the merge of physics + every bgc companion, so one ESPER
             # contributor is enough to make the bar misbehave. See `show_progress`.

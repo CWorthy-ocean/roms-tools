@@ -1,5 +1,6 @@
 import logging
 import textwrap
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -1168,6 +1169,7 @@ def test_surface_forcing_restoring_DIC_ALK_save(
         "restoring_surface_forcing_from_woa_climatology",
         "restoring_surface_forcing_from_soda",
         "bgc_surface_forcing_from_mbl_co2",
+        "myroms_surface_forcing",
     ],
 )
 def test_roundtrip_yaml(sfc_forcing_fixture, request, tmp_path, use_dask):
@@ -1458,6 +1460,89 @@ def test_era5_default_path_requires_dask(small_grid: Grid, caplog) -> None:
         )
 
     assert "defaulting to ARCO ERA5 dataset on Google Cloud" in caplog.text
+
+
+@pytest.fixture
+def myroms_surface_forcing(surface_forcing):
+    """The `surface_forcing` fixture written for myroms."""
+    return replace(surface_forcing, convention="myroms")
+
+
+def test_myroms_convention(surface_forcing, myroms_surface_forcing, tmp_path):
+    ds = surface_forcing.ds
+    ds_myroms = myroms_surface_forcing.ds
+
+    np.testing.assert_allclose(ds_myroms["Uwind"], ds["uwnd"])
+    np.testing.assert_allclose(ds_myroms["Vwind"], ds["vwnd"])
+    np.testing.assert_allclose(ds_myroms["lwrad_down"], ds["lwrad"])
+    np.testing.assert_allclose(ds_myroms["rain"], ds["rain"] * 10 / 86400, rtol=1e-6)
+
+    # relative humidity in percent, as myroms reads it (scale 0.01 in varinfo.yaml),
+    # computed before regridding so that it stays within the source range
+    assert 0 <= ds_myroms["Qair"].min() and ds_myroms["Qair"].max() <= 100.1
+    assert ds_myroms["Qair"].max() > 1
+
+    # sea level pressure in millibar, written only for myroms
+    assert "pair" not in ds
+    assert 900 < ds_myroms["Pair"].min() and ds_myroms["Pair"].max() < 1100
+    assert ds_myroms["Pair"].attrs["units"] == "millibar"
+
+    # time units with the reference date, and the time variable of each field
+    filepath = myroms_surface_forcing.save(tmp_path / "myroms_frc.nc", group=False)[0]
+    with xr.open_dataset(filepath, decode_times=False) as saved:
+        for time_name in ["time", "rad_time"]:
+            assert saved[time_name].attrs["units"] == "days since 2000-01-01 00:00:00"
+        assert "abs_time" not in saved  # myroms would read it as the time
+        for var_name in ["Uwind", "Vwind", "Tair", "Qair", "rain", "Pair"]:
+            assert saved[var_name].attrs["time"] == "time"
+        for var_name in ["swrad", "lwrad_down"]:
+            assert saved[var_name].attrs["time"] == "rad_time"
+
+
+def test_myroms_convention_missing_pair(surface_forcing, tmp_path):
+    path = tmp_path / "era5_no_msl.nc"
+    with xr.open_dataset(surface_forcing.source["path"]) as era5:
+        era5.drop_vars("msl").to_netcdf(path)
+
+    with pytest.raises(ValueError, match="sea level pressure"):
+        replace(
+            surface_forcing,
+            source={"name": "ERA5", "path": path},
+            convention="myroms",
+        )
+
+
+def test_myroms_convention_restoring(restoring_surface_forcing_from_woa_climatology):
+    sfc_forcing = replace(
+        restoring_surface_forcing_from_woa_climatology, convention="myroms"
+    )
+
+    assert "sss" not in sfc_forcing.ds
+    assert sfc_forcing.ds["SSS"].attrs["time"] == "sss_time"
+    # climatology, cycled from TIME_REF in myroms
+    assert sfc_forcing.ds["sss_time"].attrs["units"] == "days"
+    assert sfc_forcing.ds["sss_time"].attrs["cycle_length"] == 365.25
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"convention": "Myroms"}, "must be 'ucla' or 'myroms'"),
+        ({"convention": "myroms", "type": "bgc"}, "supports type='physics'"),
+        ({"convention": "myroms", "coarse_grid_mode": "always"}, "coarse grid"),
+    ],
+)
+def test_myroms_convention_errors(kwargs, match, use_dask):
+    grid = Grid(nx=2, ny=2, size_x=500, size_y=500, center_lon=0, center_lat=55, rot=10)
+    with pytest.raises(ValueError, match=match):
+        SurfaceForcing(
+            grid=grid,
+            start_time=datetime(2020, 2, 1),
+            end_time=datetime(2020, 2, 2),
+            source={"name": "ERA5", "path": "era5.nc"},
+            use_dask=use_dask,
+            **kwargs,
+        )
 
 
 # ---------------------------------------------------------------------------

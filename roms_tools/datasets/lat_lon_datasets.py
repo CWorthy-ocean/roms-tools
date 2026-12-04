@@ -3327,6 +3327,8 @@ class ERA5Dataset(LatLonDataset):
     """
 
     _default_lateral_dask_chunk: ClassVar[int] = _DEFAULT_LAT_LON_LATERAL_CHUNK
+    #: Sea level pressure, read as ``pair`` when ``read_pair`` is set.
+    pair_var_name: ClassVar[str] = "msl"
 
     rad_time_offset: ClassVar[timedelta] = timedelta(minutes=-30)
     """Offset from the radiation time stamp to the middle of its averaging period.
@@ -3371,6 +3373,8 @@ class ERA5Dataset(LatLonDataset):
     )
 
     climatology: bool = False
+    read_pair: bool = False
+    """Also read sea level pressure, as ``pair`` in millibar (myroms ``Pair``)."""
 
     # Fallback pressure, in hPa, when the source carries no pressure field. This
     # was the value hardcoded for every point and every time step before ERA5's
@@ -3418,12 +3422,18 @@ class ERA5Dataset(LatLonDataset):
         )
         return self._FALLBACK_PATM_HPA
 
+    def __post_init__(self) -> None:
+        if self.read_pair:
+            self.opt_var_names = {**self.opt_var_names, "pair": self.pair_var_name}
+        super().__post_init__()
+
     def post_process(self) -> None:
         """
         Processes and converts ERA5 data values as follows:
         - Convert radiation values from J/m^2 to W/m^2.
         - Convert rainfall from meters to cm/day.
         - Convert temperature from Kelvin to Celsius.
+        - Convert sea level pressure, if requested, from Pa to millibar.
         - Compute specific humidity ``qair`` from 2 m dewpoint if not present, using
           the surface pressure ``sp`` (or ``msl``); falls back to a fixed 1010 hPa,
           with a warning, if neither is present.
@@ -3448,6 +3458,12 @@ class ERA5Dataset(LatLonDataset):
         updates[vn["Tair"]] = ds[vn["Tair"]] - 273.15
         updates[vn["d2m"]] = ds[vn["d2m"]] - 273.15
 
+        # Sea level pressure, if requested, as its own variable in millibar
+        pair_name = self.opt_var_names.pop("pair", None)
+        if pair_name is not None and pair_name in ds:
+            updates["pair"] = ds[pair_name] / 100
+            vn["pair"] = "pair"
+
         # Apply all scalar transforms in one lazy assign
         ds = ds.assign(updates)
 
@@ -3456,6 +3472,8 @@ class ERA5Dataset(LatLonDataset):
         ds[vn["lwrad"]].attrs["units"] = "W/m^2"
         ds[vn["Tair"]].attrs["units"] = "degrees C"
         ds[vn["d2m"]].attrs["units"] = "degrees C"
+        if "pair" in ds:
+            ds["pair"].attrs["units"] = "millibar"
 
         # --- Humidity (lazy - all xarray/numpy ops on dask arrays stay lazy) ---
         if "qair" not in ds.data_vars:
@@ -3507,6 +3525,8 @@ class ERA5Dataset(LatLonDataset):
 @dataclass(kw_only=True)
 class ERA5ARCODataset(ERA5Dataset):
     # The GCP ARCO version of the dataset has different variable names
+
+    pair_var_name: ClassVar[str] = "mean_sea_level_pressure"
 
     var_names: dict[str, str] = field(
         default_factory=lambda: {

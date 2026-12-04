@@ -240,6 +240,24 @@ def test_bgc_constants_source(use_dask):
         assert np.allclose(bf.ds[f"Lig_{d}"].values, 3.0 * 3.0e-3)
 
 
+def test_no_vertical_coordinate_raises_before_loading(monkeypatch, use_dask):
+    grid = _small_bgc_grid()
+    grid.ds = grid.ds.drop_vars(["Cs_r", "Cs_w"])
+
+    def fail(self):
+        raise AssertionError("source was loaded")
+
+    monkeypatch.setattr(BoundaryForcingSource, "_get_data", fail)
+    with pytest.raises(ValueError, match="no vertical coordinate"):
+        BoundaryForcingSource(
+            grid=grid,
+            start_time=datetime(2021, 6, 29),
+            end_time=datetime(2021, 6, 30),
+            source={"name": "GLORYS", "path": "unused.nc"},
+            use_dask=use_dask,
+        )
+
+
 def test_bgc_constants_source_requires_mapping(use_dask):
     with pytest.raises(ValueError, match="non-empty 'constants' mapping"):
         BoundaryForcingSource(
@@ -2297,3 +2315,36 @@ class TestBoundaryForcingWrapper:
         assert len(bf_from_file.bgc) == len(bf.bgc)
         for original, reloaded in zip(bf.bgc, bf_from_file.bgc):
             xr.testing.assert_allclose(original.ds, reloaded.ds)
+
+
+def test_myroms_convention(use_dask, tmp_path):
+    kwargs = _coarse_glorys_kwargs(use_dask)
+    bf = BoundaryForcingSource(**kwargs)
+    bf_myroms = BoundaryForcing(**kwargs, convention="myroms")
+    ds = bf_myroms.physics.ds
+
+    xr.testing.assert_allclose(ds.drop_attrs(), bf.ds.drop_attrs())
+    assert ds["bry_time"].attrs["units"] == "days since 2000-01-01 00:00:00"
+    for var_name in ds.data_vars:
+        assert ds[var_name].attrs["time"] == "bry_time"
+
+    bry_path = bf_myroms.save(tmp_path / "bry.nc", group=False)[0][0]
+    with xr.open_dataset(bry_path, decode_times=False) as saved:
+        assert "abs_time" not in saved
+
+    filepath = tmp_path / "bf.yaml"
+    bf_myroms.to_yaml(filepath)
+    assert BoundaryForcing.from_yaml(filepath, use_dask=use_dask) == bf_myroms
+
+
+def test_myroms_convention_errors(use_dask):
+    kwargs = _coarse_glorys_kwargs(use_dask)
+    with pytest.raises(ValueError, match="must be 'ucla' or 'myroms'"):
+        BoundaryForcingSource(**kwargs, convention="Myroms")
+    with pytest.raises(ValueError, match="does not support BGC sources"):
+        BoundaryForcing(
+            **kwargs,
+            convention="myroms",
+            bgc_sources=[{"source": {"name": "constants", "constants": {"NO3": 24.0}}}],
+            bgc_model=BGCMarbl,
+        )

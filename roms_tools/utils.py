@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from roms_tools.constants import R_EARTH
+from roms_tools.constants import R_EARTH, Convention, validate_convention
 
 
 @contextlib.contextmanager
@@ -1210,6 +1210,7 @@ def save_datasets(
     format: NetCDFFormat = DEFAULT_NETCDF_FORMAT,
     serialize_dask: bool = False,
     show_progress: bool = True,
+    convention: Convention = "ucla",
 ):
     """Save the list of datasets to NetCDF files.
 
@@ -1263,6 +1264,11 @@ def save_datasets(
         write -- where the dask bar is misleading and collides with the source's
         own per-chunk prints. Purely cosmetic: it decides whether a bar is drawn,
         never how the write is scheduled.
+    convention : {"ucla", "myroms"}, optional
+        ROMS convention of the files. For ``"myroms"``, the ``abs_time`` and ``month``
+        coordinates are dropped: myroms takes the first 1-D variable whose name
+        contains "time" as the time record of a file, so ``abs_time`` would hide the
+        ``cycle_length`` of a climatology. Defaults to ``"ucla"``.
 
     Returns
     -------
@@ -1304,6 +1310,12 @@ def save_datasets(
                         da.encoding["dtype"] = "int32"
                     else:
                         da.encoding["dtype"] = "float64"
+
+    validate_convention(convention)
+    if convention == "myroms":
+        dataset_list = [
+            ds.drop_vars(["abs_time", "month"], errors="ignore") for ds in dataset_list
+        ]
 
     saved_filenames: list[Path] = []
     _patch_1d_encodings(dataset_list)

@@ -547,10 +547,38 @@ def specific_humidity_from_dewpoint(
     )
 
     # Convert relative to specific humidity
-    cff = (1.0007 + 3.46e-6 * patm) * 6.1121 * np.exp(17.502 * tair / (240.97 + tair))
-    cff = cff * rh
+    cff = _saturation_vapour_pressure(tair, patm) * rh
 
     return 0.62197 * (cff / (patm - 0.378 * cff))
+
+
+def relative_humidity_from_specific_humidity(
+    qair: xr.DataArray, tair: xr.DataArray, patm: float | xr.DataArray
+) -> xr.DataArray:
+    """Invert :func:`specific_humidity_from_dewpoint`, giving relative humidity as a
+    fraction.
+
+    Parameters
+    ----------
+    qair : xr.DataArray
+        Specific humidity in kg/kg.
+    tair : xr.DataArray
+        Air temperature at 2 m, in degrees Celsius.
+    patm : float or xr.DataArray
+        Atmospheric pressure in hPa.
+    """
+    return (
+        qair * patm / (0.62197 + 0.378 * qair) / _saturation_vapour_pressure(tair, patm)
+    )
+
+
+def _saturation_vapour_pressure(
+    tair: xr.DataArray, patm: float | xr.DataArray
+) -> xr.DataArray:
+    """Saturation vapour pressure in hPa (Buck's formula with its pressure
+    enhancement factor).
+    """
+    return (1.0007 + 3.46e-6 * patm) * 6.1121 * np.exp(17.502 * tair / (240.97 + tair))
 
 
 def bbox_indices_from_2d_latlon(

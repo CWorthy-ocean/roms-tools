@@ -73,7 +73,7 @@ from roms_tools.setup.utils import (
     physics_time_view,
     pop_grid_data,
     preflight_esper_sources,
-    set_rutgers_time,
+    set_myroms_time,
     substitute_nans_by_fillvalue,
     to_dict,
     wet_mask,
@@ -246,11 +246,11 @@ class BoundaryForcingSource:
         Indicates whether to skip validation checks in the processed data. When set to True,
         the validation process that ensures no NaN values exist at wet points
         in the processed dataset is bypassed. Defaults to False.
-    convention : {"ucla", "rutgers"}, optional
-        ROMS version the boundary forcing is written for. ``"rutgers"`` writes ``bry_time``
-        in "days since ``model_reference_date``" and a ``time`` attribute on each
-        variable, as read by Rutgers ROMS. Only ``type="physics"`` is supported.
-        Defaults to ``"ucla"``.
+    convention : {"ucla", "myroms"}, optional
+        ROMS version the boundary forcing is written for. ``"myroms"`` writes
+        ``bry_time`` in "days since ``model_reference_date``" and a ``time`` attribute
+        on each variable, as read by myroms (https://www.myroms.org). Only
+        ``type="physics"`` is supported. Defaults to ``"ucla"``.
     bgc_interpolation_method : str, optional
         Vertical interpolation method for BGC tracers (only used when ``type='bgc'``).
         One of:
@@ -328,7 +328,7 @@ class BoundaryForcingSource:
     treated as ``"inverse_dist"``. Ignored when ``prefill`` is set."""
     extrap_kwargs: dict | None = None
     """Method-specific options for ``extrap_method`` (e.g. ``num_src_pnts``/``dist_exponent``)."""
-    convention: Literal["ucla", "rutgers"] = "ucla"
+    convention: Literal["ucla", "myroms"] = "ucla"
     """ROMS version the boundary forcing is written for."""
     bottom_fill_blend_m: float = BOTTOM_FILL_BLEND_M
     """Blend length (m) below the source bottom, over which a tracer in a cell deeper than
@@ -778,8 +778,8 @@ class BoundaryForcingSource:
         # substitute NaNs over land by a fill value to avoid blow-up of ROMS
         ds = self._fill_nans_over_land(ds)
 
-        if self.convention == "rutgers":
-            ds = set_rutgers_time(ds, "bry_time", self.model_reference_date)
+        if self.convention == "myroms":
+            ds = set_myroms_time(ds, "bry_time", self.model_reference_date)
 
         self.ds = ds
 
@@ -1132,10 +1132,10 @@ class BoundaryForcingSource:
         if self.type not in {"physics", "bgc"}:
             raise ValueError("`type` must be either 'physics' or 'bgc'.")
 
-        if self.convention not in ["ucla", "rutgers"]:
-            raise ValueError("`convention` must be 'ucla' or 'rutgers'.")
-        if self.convention == "rutgers" and self.type == "bgc":
-            raise ValueError("convention='rutgers' supports type='physics' only.")
+        if self.convention not in ["ucla", "myroms"]:
+            raise ValueError("`convention` must be 'ucla' or 'myroms'.")
+        if self.convention == "myroms" and self.type == "bgc":
+            raise ValueError("convention='myroms' supports type='physics' only.")
 
         if self.type == "physics" and self.use_vars is not None:
             raise ValueError("`use_vars` only applies when `type='bgc'`.")
@@ -2028,7 +2028,7 @@ class BoundaryForcing:
     bgc_interpolation_method: str = "depth"
     """Wrapper-level default vertical interpolation method for BGC tracers;
     overridden per-source by that source's own entry in ``bgc_sources``."""
-    convention: Literal["ucla", "rutgers"] = "ucla"
+    convention: Literal["ucla", "myroms"] = "ucla"
     """ROMS version the boundary forcing is written for."""
 
     # `compare=False`: these hold constituent `BoundaryForcingSource` objects,
@@ -2051,8 +2051,8 @@ class BoundaryForcing:
         # (None, an instance, an unrelated class) should fail here, not after
         # the physics regrid has already been paid for.
         bgc_sources = self.bgc_sources or []
-        if self.convention == "rutgers" and bgc_sources:
-            raise ValueError("convention='rutgers' does not support BGC sources.")
+        if self.convention == "myroms" and bgc_sources:
+            raise ValueError("convention='myroms' does not support BGC sources.")
         if not isinstance(self.groom, bool):
             raise TypeError(f"`groom` must be True or False, got {self.groom!r}.")
         # Fail on bad or contradictory settings before any regrid.

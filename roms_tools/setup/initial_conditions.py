@@ -71,7 +71,7 @@ from roms_tools.setup.utils import (
     nan_check_batch,
     pop_grid_data,
     preflight_esper_sources,
-    set_rutgers_time,
+    set_myroms_time,
     substitute_nans_by_fillvalue,
     to_dict,
     wet_mask,
@@ -225,12 +225,12 @@ class InitialConditionsSource:
         Indicates whether to skip validation checks in the processed data. When set to True,
         the validation process that ensures no NaN values exist at wet points
         in the processed dataset is bypassed. Defaults to False.
-    convention : {"ucla", "rutgers"}, optional
-        ROMS version the initial conditions are written for. ``"rutgers"`` writes
+    convention : {"ucla", "myroms"}, optional
+        ROMS version the initial conditions are written for. ``"myroms"`` writes
         ``ocean_time`` in "seconds since ``model_reference_date``" and the vertical
         coordinate parameters (``Vtransform``, ``Vstretching``, ``theta_s``, ``theta_b``,
-        ``hc``) as scalar variables, as in Rutgers ROMS files. Only ``type="physics"``
-        is supported. Defaults to ``"ucla"``.
+        ``hc``) as scalar variables, as in myroms (https://www.myroms.org) files. Only
+        ``type="physics"`` is supported. Defaults to ``"ucla"``.
     bgc_interpolation_method : str, optional
         Vertical interpolation method for BGC tracers. One of:
 
@@ -407,7 +407,7 @@ class InitialConditionsSource:
     source."""
     extrap_kwargs: dict | None = None
     """Method-specific options for ``extrap_method``. Applies only to lat/lon sources."""
-    convention: Literal["ucla", "rutgers"] = "ucla"
+    convention: Literal["ucla", "myroms"] = "ucla"
     """ROMS version the initial conditions are written for."""
     bottom_fill_blend_m: float = BOTTOM_FILL_BLEND_M
     """Blend length (m) below the source bottom, over which a tracer in a cell deeper than
@@ -507,9 +507,9 @@ class InitialConditionsSource:
         # substitute NaNs over land by a fill value to avoid blow-up of ROMS
         ds = self._fill_nans_over_land(ds)
 
-        if self.convention == "rutgers":
-            ds = set_rutgers_time(ds, "ocean_time", self.model_reference_date)
-            # vertical coordinate parameters, as in Rutgers ROMS files
+        if self.convention == "myroms":
+            ds = set_myroms_time(ds, "ocean_time", self.model_reference_date)
+            # vertical coordinate parameters, as in myroms files
             ds["Vtransform"] = self.grid.vtransform
             ds["Vstretching"] = self.grid.vstretching
             for name in ["theta_s", "theta_b", "hc"]:
@@ -1051,10 +1051,10 @@ class InitialConditionsSource:
     def _input_checks(self):
         if self.type not in ("physics", "bgc"):
             raise ValueError(f"`type` must be 'physics' or 'bgc', got {self.type!r}.")
-        if self.convention not in ["ucla", "rutgers"]:
-            raise ValueError("`convention` must be 'ucla' or 'rutgers'.")
-        if self.convention == "rutgers" and self.type == "bgc":
-            raise ValueError("convention='rutgers' supports type='physics' only.")
+        if self.convention not in ["ucla", "myroms"]:
+            raise ValueError("`convention` must be 'ucla' or 'myroms'.")
+        if self.convention == "myroms" and self.type == "bgc":
+            raise ValueError("convention='myroms' supports type='physics' only.")
 
         # -------------------------------------------------------
         # type / physics_forcing checks
@@ -1766,8 +1766,8 @@ class InitialConditionsSource:
             raise ValueError(
                 "`bgc` must contain at least one InitialConditionsSource object."
             )
-        if physics.convention == "rutgers":
-            raise ValueError("convention='rutgers' does not support BGC sources.")
+        if physics.convention == "myroms":
+            raise ValueError("convention='myroms' does not support BGC sources.")
         for i, b in enumerate(bgc_list):
             if b.physics_forcing is not physics:
                 raise ValueError(
@@ -2051,7 +2051,7 @@ class InitialConditions:
     """xESMF destination extrapolation used on the default no-prefill path."""
     extrap_kwargs: dict | None = None
     """Method-specific options for ``extrap_method``."""
-    convention: Literal["ucla", "rutgers"] = "ucla"
+    convention: Literal["ucla", "myroms"] = "ucla"
     """ROMS version the initial conditions are written for."""
     bottom_fill_blend_m: float = BOTTOM_FILL_BLEND_M
     """Blend length (m) below the source bottom; see :class:`InitialConditionsSource`."""
@@ -2106,8 +2106,8 @@ class InitialConditions:
         if self.bgc_source is not None:
             bgc_sources = [{"source": self.bgc_source, "use_vars": self.use_vars}]
         bgc_sources = bgc_sources or []
-        if self.convention == "rutgers" and bgc_sources:
-            raise ValueError("convention='rutgers' does not support BGC sources.")
+        if self.convention == "myroms" and bgc_sources:
+            raise ValueError("convention='myroms' does not support BGC sources.")
         if not isinstance(self.groom, bool):
             raise TypeError(f"`groom` must be True or False, got {self.groom!r}.")
         # Fail on bad or contradictory settings before any regrid.

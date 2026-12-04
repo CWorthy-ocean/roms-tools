@@ -51,7 +51,7 @@ from roms_tools.setup.utils import (
     group_dataset,
     min_dist_to_land,
     nan_check,
-    set_rutgers_time,
+    set_myroms_time,
     substitute_nans_by_fillvalue,
     to_dict,
     write_to_yaml,
@@ -169,12 +169,12 @@ class SurfaceForcing:
         the validation process that ensures no NaN values exist at wet points
         in the processed dataset is bypassed. Defaults to False. Has no effect for
         CONUS404, whose output keeps NaN outside its footprint (see Notes).
-    convention : {"ucla", "rutgers"}, optional
-        ROMS version the surface forcing is written for. ``"rutgers"`` writes the names,
-        units and time attributes read by Rutgers ROMS: ``Uwind``, ``Vwind``, ``Qair``
-        (relative humidity as a fraction), ``rain`` (kg m-2 s-1), ``lwrad_down``
-        (downward longwave radiation, which needs ``LONGWAVE_OUT``) and, for restoring,
-        ``SSS``. Air pressure ``Pair`` is written from ERA5 sea level pressure in
+    convention : {"ucla", "myroms"}, optional
+        ROMS version the surface forcing is written for. ``"myroms"`` writes the names,
+        units and time attributes read by myroms (https://www.myroms.org): ``Uwind``,
+        ``Vwind``, ``Qair`` (relative humidity as a fraction), ``rain`` (kg m-2 s-1),
+        ``lwrad_down`` (downward longwave radiation, which needs ``LONGWAVE_OUT``) and,
+        for restoring, ``SSS``. Air pressure ``Pair`` is written from ERA5 sea level pressure in
         millibar, so the ERA5 source must contain it (``msl``, or
         ``mean_sea_level_pressure`` in the ARCO archive). Only ``"physics"`` and
         ``"sss"`` restoring are supported, without the coarse grid. Defaults to
@@ -269,7 +269,7 @@ class SurfaceForcing:
     ``"inverse_dist"``. Ignored when a ``prefill`` is set or on the scipy path."""
     extrap_kwargs: dict | None = None
     """Method-specific keyword arguments for ``extrap_method``."""
-    convention: Literal["ucla", "rutgers"] = "ucla"
+    convention: Literal["ucla", "myroms"] = "ucla"
     """ROMS version the surface forcing is written for."""
 
     ds: xr.Dataset = field(init=False, repr=False)
@@ -299,7 +299,7 @@ class SurfaceForcing:
 
         if self.coarse_grid_mode == "always":
             use_coarse_grid = True
-        elif self.coarse_grid_mode == "never" or self.convention == "rutgers":
+        elif self.coarse_grid_mode == "never" or self.convention == "myroms":
             use_coarse_grid = False
         elif self.coarse_grid_mode == "auto":
             use_coarse_grid = self._determine_coarse_grid_usage(data)
@@ -409,8 +409,8 @@ class SurfaceForcing:
             # substitute NaNs over land by a fill value to avoid blow-up of ROMS
             ds = self._fill_nans_over_land(ds)
 
-        if self.convention == "rutgers":
-            ds = self._to_rutgers(ds)
+        if self.convention == "myroms":
+            ds = self._to_myroms(ds)
 
         self.ds = ds
 
@@ -569,22 +569,22 @@ class SurfaceForcing:
                     "When 'name' is 'SODA', monthly `dic` and `talk` data is expected. 'climatology' must be 'False'"
                 )
 
-        if self.convention not in ["ucla", "rutgers"]:
-            raise ValueError("`convention` must be 'ucla' or 'rutgers'.")
-        if self.convention == "rutgers":
+        if self.convention not in ["ucla", "myroms"]:
+            raise ValueError("`convention` must be 'ucla' or 'myroms'.")
+        if self.convention == "myroms":
             if self.type == "bgc" or (
                 self.type == "restoring" and list(self.restoring_forces) != ["sss"]
             ):
                 raise ValueError(
-                    "convention='rutgers' supports type='physics' and 'sss' restoring only."
+                    "convention='myroms' supports type='physics' and 'sss' restoring only."
                 )
             if self.coarse_grid_mode == "always":
                 raise ValueError(
-                    "convention='rutgers' does not support the coarse grid; use coarse_grid_mode='never'."
+                    "convention='myroms' does not support the coarse grid; use coarse_grid_mode='never'."
                 )
             if self.type == "physics" and self.source["name"] != "ERA5":
                 raise ValueError(
-                    "convention='rutgers' supports ERA5 physics only, which provides "
+                    "convention='myroms' supports ERA5 physics only, which provides "
                     "the sea level pressure written as `Pair`."
                 )
 
@@ -664,8 +664,8 @@ class SurfaceForcing:
         # Enforce double precision to ensure reproducibility
         data.convert_to_float64()
 
-        if self.convention == "rutgers" and self.type == "physics":
-            # Rutgers ROMS reads relative humidity. Computing it on the source grid,
+        if self.convention == "myroms" and self.type == "physics":
+            # myroms reads relative humidity. Computing it on the source grid,
             # by inverting the conversion to specific humidity done when reading the
             # source data, keeps it within the source range when regridded. Sea level
             # pressure (hPa) equals the surface pressure used there over the ocean.
@@ -879,14 +879,14 @@ class SurfaceForcing:
                     raise ValueError(
                         "Cloud-based ERA5 access requires `use_dask=True`. Please enable Dask by setting `use_dask=True`."
                     )
-                if self.convention == "rutgers":
+                if self.convention == "myroms":
                     data = dataset_cls(**data_dict, read_pair=True)
                     if "pair" not in data.ds:
                         raise ValueError(
-                            "convention='rutgers' needs sea level pressure "
+                            "convention='myroms' needs sea level pressure "
                             f"(`{dataset_cls.pair_var_name}`) in the ERA5 source to "
                             "write `Pair`; add it to the source, or define ANA_PAIR in "
-                            "Rutgers ROMS and use convention='ucla' for the other fields."
+                            "myroms and use convention='ucla' for the other fields."
                         )
                 else:
                     data = dataset_cls(**data_dict)
@@ -1015,7 +1015,7 @@ class SurfaceForcing:
                     "validate": True,
                 },
             }
-            if self.convention == "rutgers":
+            if self.convention == "myroms":
                 variable_info["pair"] = {**default_info, "validate": True}
         elif self.type == "bgc":
             if self.source["name"] == "MBL_co2":
@@ -1319,10 +1319,8 @@ class SurfaceForcing:
 
         return ds
 
-    def _to_rutgers(self, ds):
-        """Convert to the variable names, units and time attributes read by Rutgers
-        ROMS.
-        """
+    def _to_myroms(self, ds):
+        """Convert to the variable names, units and time attributes read by myroms."""
         if self.type == "physics":
             # qair holds relative humidity, computed before regridding
             ds["qair"].attrs = {
@@ -1346,20 +1344,20 @@ class SurfaceForcing:
             )
             if "rad_time" in ds:
                 rad_vars = ["swrad", "lwrad_down"]
-                ds = set_rutgers_time(
+                ds = set_myroms_time(
                     ds,
                     "time",
                     self.model_reference_date,
                     [name for name in ds.data_vars if name not in rad_vars],
                 )
-                ds = set_rutgers_time(
+                ds = set_myroms_time(
                     ds, "rad_time", self.model_reference_date, rad_vars
                 )
             else:
-                ds = set_rutgers_time(ds, "time", self.model_reference_date)
+                ds = set_myroms_time(ds, "time", self.model_reference_date)
         else:
             ds = ds.rename({"sss": "SSS"})
-            ds = set_rutgers_time(ds, "sss_time", self.model_reference_date)
+            ds = set_myroms_time(ds, "sss_time", self.model_reference_date)
 
         return ds
 

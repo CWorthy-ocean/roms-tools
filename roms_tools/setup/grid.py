@@ -105,7 +105,7 @@ class Grid:
         An existing grid file to load instead of generating a new grid. The vertical
         coordinate parameters are then read from the file. If the file has none, they
         are not assumed: pass `N`, `theta_s`, `theta_b` and `hc` (and `vtransform` and
-        `vstretching` for Rutgers ROMS) if the vertical coordinate is needed.
+        `vstretching` for myroms) if the vertical coordinate is needed.
 
     Raises
     ------
@@ -713,7 +713,7 @@ class Grid:
         self,
         filepath: str | Path,
         format: NetCDFFormat = DEFAULT_NETCDF_FORMAT,
-        convention: Literal["ucla", "rutgers"] = "ucla",
+        convention: Literal["ucla", "myroms"] = "ucla",
     ) -> None:
         """Save the grid information to a NetCDF file.
 
@@ -723,16 +723,16 @@ class Grid:
             The base path or filename where the dataset should be saved.
         format : {"NETCDF4", "NETCDF3_CLASSIC", "NETCDF3_64BIT_OFFSET", "NETCDF3_64BIT_DATA"}, optional
             NetCDF file format. Defaults to ``"NETCDF4"``.
-        convention : {"ucla", "rutgers"}, optional
-            ROMS convention to write the file for. ``"rutgers"`` also writes the classic ROMS grid variables ``xl``, ``el``, ``dndx``, ``dmde``, ``mask_psi``, ``lon_psi`` and ``lat_psi`` that Rutgers ROMS requires. Defaults to ``"ucla"``.
+        convention : {"ucla", "myroms"}, optional
+            ROMS convention to write the file for. ``"myroms"`` also writes the classic ROMS grid variables ``xl``, ``el``, ``dndx``, ``dmde``, ``mask_psi``, ``lon_psi`` and ``lat_psi`` that myroms (https://www.myroms.org) requires. Defaults to ``"ucla"``.
 
         Returns
         -------
         List[Path]
             A list of Path objects for the filenames that were saved.
         """
-        if convention not in ["ucla", "rutgers"]:
-            raise ValueError("`convention` must be 'ucla' or 'rutgers'.")
+        if convention not in ["ucla", "myroms"]:
+            raise ValueError("`convention` must be 'ucla' or 'myroms'.")
 
         # Ensure filepath is a Path object
         filepath = Path(filepath)
@@ -742,7 +742,7 @@ class Grid:
             filepath = filepath.with_suffix("")
 
         ds = self.ds.load()
-        if convention == "rutgers":
+        if convention == "myroms":
             ds = add_classic_grid_variables(ds)
         dataset_list = [ds]
         output_filenames = [str(filepath)]
@@ -858,9 +858,9 @@ class Grid:
         ):
             logging.warning(
                 "This grid file was not made by ROMS-Tools and uses the classic ROMS grid "
-                "layout (as made by Rutgers ROMS tools). If it is for Rutgers ROMS, pass "
+                "layout (as made by myroms tools). If it is for myroms, pass "
                 "vtransform and vstretching with the vertical coordinate parameters "
-                "(defaults are 2 and 4), and pass convention='rutgers' to the forcing "
+                "(defaults are 2 and 4), and pass convention='myroms' to the forcing "
                 "classes, since ROMS-Tools writes input files for UCLA-ROMS by default."
             )
         grid.vtransform = vtransform or int(grid.ds.attrs.get("Vtransform", 2))
@@ -1924,7 +1924,7 @@ def add_classic_grid_variables(ds: xr.Dataset) -> xr.Dataset:
     """Return a copy of the grid dataset with the classic ROMS grid variables.
 
     These variables of the classic ROMS grid layout (``xl``, ``el``, ``dndx``,
-    ``dmde``, ``mask_psi``, ``lon_psi``, ``lat_psi``) are read by Rutgers ROMS;
+    ``dmde``, ``mask_psi``, ``lon_psi``, ``lat_psi``) are read by myroms;
     ROMS-Tools itself never reads them. They are always recomputed from ``pm``,
     ``pn``, ``mask_rho``, ``lon_rho`` and ``lat_rho``, overwriting existing ones.
 

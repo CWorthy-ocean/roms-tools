@@ -11,7 +11,7 @@ from roms_tools.utils import (
 
 def compute_cs(sigma, theta_s, theta_b, vstretching=4):
     """Compute the S-coordinate stretching curves for the ROMS vertical stretching
-    function ``Vstretching`` (see Rutgers ROMS ``set_scoord.F``). UCLA-ROMS uses
+    function ``Vstretching`` (see myroms ``set_scoord.F``). UCLA-ROMS uses
     ``Vstretching = 4`` (Shchepetkin and McWilliams, 2009).
 
     Parameters
@@ -185,7 +185,7 @@ def get_vertical_coordinate(grid_ds, depth_type="layer"):
     if "hc" not in grid_ds.attrs or "Cs_r" not in grid_ds:
         raise ValueError(
             "The grid has no vertical coordinate. Provide N, theta_s, theta_b and hc "
-            "(and vtransform and vstretching for Rutgers ROMS) when creating the Grid, "
+            "(and vtransform and vstretching for myroms) when creating the Grid, "
             "or call Grid.update_vertical_coordinate."
         )
     if depth_type == "layer":

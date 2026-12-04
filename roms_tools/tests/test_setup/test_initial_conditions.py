@@ -1961,7 +1961,7 @@ def test_static_bgc_source_glodap_missing_ts_warns_and_uses_fallback(tmp_path, c
     assert got_alk == pytest.approx(2300.0 * 1025.0 / 1000.0, rel=1e-6)
 
 
-def test_rutgers_convention(initial_conditions, use_dask, tmp_path):
+def test_myroms_convention(initial_conditions, use_dask, tmp_path):
     kwargs = {
         "grid": initial_conditions.grid,
         "ini_time": initial_conditions.ini_time,
@@ -1970,8 +1970,8 @@ def test_rutgers_convention(initial_conditions, use_dask, tmp_path):
         "regrid_method": "scipy",
         "use_dask": use_dask,
     }
-    ic_rutgers = InitialConditions(**kwargs, convention="rutgers")
-    ds = ic_rutgers.ds
+    ic_myroms = InitialConditions(**kwargs, convention="myroms")
+    ds = ic_myroms.ds
 
     for var_name in initial_conditions.ds.data_vars:
         np.testing.assert_allclose(ds[var_name], initial_conditions.ds[var_name])
@@ -1981,11 +1981,11 @@ def test_rutgers_convention(initial_conditions, use_dask, tmp_path):
     assert ds["Vstretching"] == 4 and ds["Vstretching"].dtype.kind == "i"
     assert ds["hc"] == 250.0
 
-    # abs_time is dropped from the file, which Rutgers ROMS would read as the time,
+    # abs_time is dropped from the file, which myroms would read as the time,
     # whether the file is saved by InitialConditions or by its InitialConditionsSource
     ini_paths = [
-        ic_rutgers.save(tmp_path / "ini.nc")[0],
-        ic_rutgers.physics.save(tmp_path / "ini_physics.nc")[0],
+        ic_myroms.save(tmp_path / "ini.nc")[0],
+        ic_myroms.physics.save(tmp_path / "ini_physics.nc")[0],
     ]
     for ini_path in ini_paths:
         with xr.open_dataset(ini_path, decode_times=False) as saved:
@@ -1993,13 +1993,13 @@ def test_rutgers_convention(initial_conditions, use_dask, tmp_path):
     assert "abs_time" in ds.coords
 
     filepath = tmp_path / "ic.yaml"
-    ic_rutgers.to_yaml(filepath)
-    assert InitialConditions.from_yaml(filepath, use_dask=use_dask) == ic_rutgers
+    ic_myroms.to_yaml(filepath)
+    assert InitialConditions.from_yaml(filepath, use_dask=use_dask) == ic_myroms
 
     with pytest.raises(ValueError, match="does not support BGC sources"):
         InitialConditions(
             **kwargs,
-            convention="rutgers",
+            convention="myroms",
             bgc_sources=[{"source": {"name": "constants", "constants": {"NO3": 24.0}}}],
             bgc_model=BGCMarbl,
         )

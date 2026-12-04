@@ -126,11 +126,11 @@ class TidalForcing:
     extrap_kwargs : dict, optional
         Method-specific options for ``extrap_method``: ``num_src_pnts`` /
         ``dist_exponent`` for ``"inverse_dist"``. Defaults to ``None``.
-    convention : {"ucla", "rutgers"}, optional
-        ROMS version the tidal forcing is written for. ``"rutgers"`` writes tidal
-        elevation amplitude/phase and current ellipses on rho-points, as read by Rutgers
-        ROMS, with ``zero_phase_date`` set to ``model_reference_date``. The tidal
-        potential is not included. Defaults to ``"ucla"``.
+    convention : {"ucla", "myroms"}, optional
+        ROMS version the tidal forcing is written for. ``"myroms"`` writes tidal
+        elevation amplitude/phase and current ellipses on rho-points, as read by
+        myroms (https://www.myroms.org), with ``zero_phase_date`` set to
+        ``model_reference_date``. The tidal potential is not included. Defaults to ``"ucla"``.
 
     Examples
     --------
@@ -185,7 +185,7 @@ class TidalForcing:
     masked. Ignored when ``prefill`` is set or on the scipy path."""
     extrap_kwargs: dict | None = None
     """Method-specific options for ``extrap_method``."""
-    convention: Literal["ucla", "rutgers"] = "ucla"
+    convention: Literal["ucla", "myroms"] = "ucla"
     """ROMS version the tidal forcing is written for."""
 
     ds: xr.Dataset = field(init=False, repr=False)
@@ -246,8 +246,8 @@ class TidalForcing:
                             data.ds[data.var_names[var_name]]
                         )
 
-        if self.convention == "rutgers":
-            ds = self._to_rutgers(processed_fields, tidal_data.datasets["omega"])
+        if self.convention == "myroms":
+            ds = self._to_myroms(processed_fields, tidal_data.datasets["omega"])
         else:
             # rotation of velocities and interpolation to u/v points
             vector_pairs = get_vector_pairs(self.variable_info)
@@ -303,8 +303,8 @@ class TidalForcing:
             if self.bypass_validation:
                 ds[var_name] = substitute_nans_by_fillvalue(ds[var_name])
             else:
-                if self.convention == "rutgers":
-                    # Rutgers ROMS tidal fields are all at rho-points, next to scalars
+                if self.convention == "myroms":
+                    # myroms tidal fields are all at rho-points, next to scalars
                     if "eta_rho" not in ds[var_name].dims:
                         continue
                     location = "rho"
@@ -342,8 +342,8 @@ class TidalForcing:
             raise ValueError("`source` must include a 'path'.")
         if self.ntides > 15:
             raise ValueError("`ntides` must be at most 15.")
-        if self.convention not in ["ucla", "rutgers"]:
-            raise ValueError("`convention` must be 'ucla' or 'rutgers'.")
+        if self.convention not in ["ucla", "myroms"]:
+            raise ValueError("`convention` must be 'ucla' or 'myroms'.")
 
     def _get_data(self):
         """Loads tidal forcing data based on the specified source."""
@@ -430,13 +430,13 @@ class TidalForcing:
 
         self.variable_info = variable_info
 
-    def _to_rutgers(self, processed_fields, omega):
+    def _to_myroms(self, processed_fields, omega):
         """Convert the complex harmonics to tidal elevation amplitude/phase and current
-        ellipses (following Rutgers' ``ap2ep.m``), as read by Rutgers ROMS.
+        ellipses (following the myroms Matlab tools' ``ap2ep.m``), as read by myroms.
 
-        UCLA-ROMS reconstructs a constituent as ``Re cos(wt) - Im sin(wt)`` and Rutgers
-        ROMS as ``A cos(wt - phase)``. Currents stay eastward/northward because Rutgers
-        ROMS rotates the ellipses to the grid itself.
+        UCLA-ROMS reconstructs a constituent as ``Re cos(wt) - Im sin(wt)`` and myroms
+        as ``A cos(wt - phase)``. Currents stay eastward/northward because myroms
+        rotates the ellipses to the grid itself.
         """
         for var_name in ["u_Re", "v_Re", "u_Im", "v_Im"]:
             processed_fields[var_name] = processed_fields[var_name] / self.grid.ds.h
@@ -541,7 +541,7 @@ class TidalForcing:
         This check is applied to the first constituent (`ntides=0`) of each variable in the dataset.
         The method utilizes `self.grid.ds.mask_rho` to determine the wet points in the domain.
         """
-        if self.convention == "rutgers":
+        if self.convention == "myroms":
             for var_name in ["tide_Eamp", "tide_Cmax"]:
                 nan_check(ds[var_name].isel(tide_period=0), self.grid.ds.mask_rho)
             return
@@ -575,7 +575,7 @@ class TidalForcing:
             - "v_Re": Real part of tidal velocity in the y-direction.
             - "v_Im": Imaginary part of tidal velocity in the y-direction.
 
-            For ``convention="rutgers"``: "tide_Eamp", "tide_Ephase", "tide_Cmax",
+            For ``convention="myroms"``: "tide_Eamp", "tide_Ephase", "tide_Cmax",
             "tide_Cmin", "tide_Cangle" or "tide_Cphase".
 
         ntides : int, optional

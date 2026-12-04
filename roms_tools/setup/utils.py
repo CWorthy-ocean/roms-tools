@@ -2462,7 +2462,7 @@ def find_coastal_cells(mask: np.ndarray, interior_only: bool = False) -> np.ndar
         2D array of shape (eta_rho, xi_rho) where 1=ocean and 0=land.
     interior_only : bool, optional
         Whether to count only ocean cells inside the domain, not on its outer rows
-        and columns (as for Rutgers ROMS point sources). Defaults to False.
+        and columns (as for myroms point sources). Defaults to False.
 
     Returns
     -------
@@ -2715,18 +2715,18 @@ def add_time_info_to_ds(
     return ds, time
 
 
-def set_rutgers_time(
+def set_myroms_time(
     ds: xr.Dataset,
     time_name: str,
     model_reference_date: datetime,
     var_names: list[str] | None = None,
 ) -> xr.Dataset:
-    """Set the time units and attributes read by Rutgers ROMS.
+    """Set the time units and attributes read by myroms.
 
-    Rutgers ROMS only uses the reference date of time units containing "since", and
+    myroms only uses the reference date of time units containing "since", and
     finds the time variable of each field from its ``time`` attribute. Climatologies
-    (with ``cycle_length``) keep units without a reference date, as in Rutgers ROMS
-    climatology files, since Rutgers ROMS cycles them from ``TIME_REF``.
+    (with ``cycle_length``) keep units without a reference date, as in myroms
+    climatology files, since myroms cycles them from ``TIME_REF``.
 
     Parameters
     ----------

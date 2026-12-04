@@ -1267,9 +1267,9 @@ def test_from_file_partial_parameters_raises_error(grid, tmp_path):
         Grid(filename=path, theta_s=5.0)
 
 
-def test_save_rutgers_convention(grid, tmp_path, caplog):
-    path = tmp_path / "rutgers_grid.nc"
-    grid.save(path, convention="rutgers")
+def test_save_myroms_convention(grid, tmp_path, caplog):
+    path = tmp_path / "myroms_grid.nc"
+    grid.save(path, convention="myroms")
     ds = xr.open_dataset(path)
 
     n_eta, n_xi = ds.mask_rho.shape
@@ -1301,8 +1301,8 @@ def test_save_rutgers_convention(grid, tmp_path, caplog):
 
     assert "xl" not in grid.ds
     assert "mask_psi" not in grid.ds
-    with pytest.raises(ValueError, match="must be 'ucla' or 'rutgers'"):
-        grid.save(tmp_path / "invalid", convention="Rutgers")
+    with pytest.raises(ValueError, match="must be 'ucla' or 'myroms'"):
+        grid.save(tmp_path / "invalid", convention="Myroms")
 
     with caplog.at_level(logging.WARNING):
         reloaded = Grid(filename=path)
@@ -1310,12 +1310,12 @@ def test_save_rutgers_convention(grid, tmp_path, caplog):
     xr.testing.assert_equal(reloaded.ds["h"], grid.ds["h"])
 
 
-def test_save_rutgers_convention_straddling_grid(tmp_path):
+def test_save_myroms_convention_straddling_grid(tmp_path):
     """lon_psi is averaged across the Greenwich meridian without a 360-to-0 jump."""
     grid = Grid(nx=4, ny=4, size_x=300, size_y=300, center_lon=0, center_lat=50, N=3)
     assert grid.ds.attrs["straddle"] == "True"
     path = tmp_path / "straddling_grid.nc"
-    grid.save(path, convention="rutgers")
+    grid.save(path, convention="myroms")
     lon_psi = xr.open_dataset(path).lon_psi.values
     assert ((0 <= lon_psi) & (lon_psi <= 360)).all()  # a -0 average wraps to 360
     assert (lon_psi > 180).any() and (lon_psi < 180).any()
@@ -1339,42 +1339,42 @@ def test_add_classic_grid_variables_antimeridian():
     )
 
 
-def test_rutgers_grid(grid, tmp_path, caplog):
+def test_myroms_grid(grid, tmp_path, caplog):
     # UCLA-ROMS Vtransform and Vstretching are not written to YAML
     assert "vtransform" not in grid.grid_to_dict()
 
-    # Mimic a Rutgers ROMS grid file: no vertical coordinate, xl/el and psi-point
+    # Mimic a myroms grid file: no vertical coordinate, xl/el and psi-point
     # variables, and a descriptive title
     ds = grid.ds.drop_vars(["Cs_r", "Cs_w", "sigma_r", "sigma_w"])
-    ds.attrs = {"title": "Rutgers ROMS grid"}
+    ds.attrs = {"title": "myroms grid"}
     ds["xl"] = 1.0
     ds["el"] = 1.0
     ds["mask_psi"] = 1.0
-    path = tmp_path / "rutgers_grid.nc"
+    path = tmp_path / "myroms_grid.nc"
     ds.to_netcdf(path)
 
     with caplog.at_level(logging.WARNING):
-        rutgers_grid = Grid(filename=path)
+        myroms_grid = Grid(filename=path)
     assert "classic ROMS grid layout" in caplog.text
-    assert rutgers_grid.N is None
+    assert myroms_grid.N is None
     with pytest.raises(ValueError, match="no vertical coordinate"):
-        compute_depth_coordinates(rutgers_grid.ds)
+        compute_depth_coordinates(myroms_grid.ds)
     with pytest.raises(ValueError, match="no vertical coordinate"):
-        rutgers_grid.plot_vertical_coordinate(eta=0)
+        myroms_grid.plot_vertical_coordinate(eta=0)
     with pytest.raises(ValueError, match="together with"):
         Grid(filename=path, vtransform=1)
 
     params = {"N": 5, "theta_s": 4.5, "theta_b": 0.95, "hc": 1e4}
     assert Grid(filename=path, **params).vtransform == 2
 
-    rutgers_grid = Grid(filename=path, **params, vtransform=1, vstretching=1)
+    myroms_grid = Grid(filename=path, **params, vtransform=1, vstretching=1)
     # ROMS uses hc = min(hmin, Tcline) with Vtransform 1
-    assert rutgers_grid.hc == pytest.approx(float(ds.h.min()))
-    assert rutgers_grid.ds.attrs["Vtransform"] == 1
+    assert myroms_grid.hc == pytest.approx(float(ds.h.min()))
+    assert myroms_grid.ds.attrs["Vtransform"] == 1
     npt.assert_allclose(
-        rutgers_grid.ds.Cs_r, sigma_stretch(4.5, 0.95, 5, "r", 1)[0], rtol=1e-6
+        myroms_grid.ds.Cs_r, sigma_stretch(4.5, 0.95, 5, "r", 1)[0], rtol=1e-6
     )
-    compute_depth_coordinates(rutgers_grid.ds)
+    compute_depth_coordinates(myroms_grid.ds)
 
     # theta_b = 0 is valid with Vstretching 1
     kwargs = {"size_x": 100, "size_y": 100, "center_lon": -20, "center_lat": 0}

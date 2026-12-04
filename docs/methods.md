@@ -121,7 +121,7 @@ Following {cite}`shchepetkin_correction_2009` (see also Figure 2 in {cite}`lemar
 
 Here, $\zeta(x,y,t)$ is the time-varying sea surface height, and $h(x,y)$ is the unperturbed water column thickness, given by the topography. $z = -h(x,y)$ corresponds to the ocean bottom.
 
-These are the vertical stretching function and transformation used by UCLA-ROMS (`Vstretching = 4` and `Vtransform = 2` in Rutgers ROMS terms). For Rutgers ROMS grids, `ROMS-Tools` also supports the other Rutgers ROMS options through the `vtransform` and `vstretching` grid parameters, following Rutgers ROMS `set_scoord.F` and `set_depth.F`.
+These are the vertical stretching function and transformation used by UCLA-ROMS (`Vstretching = 4` and `Vtransform = 2` in the terms of myroms, the ROMS distributed at https://www.myroms.org and often called Rutgers ROMS). For myroms grids, `ROMS-Tools` also supports the other myroms options through the `vtransform` and `vstretching` grid parameters, following myroms `set_scoord.F` and `set_depth.F`.
 
 Example plots of the vertical stretching functions and layer depths can be found [here](grid.ipynb#The-vertical-coordinate-system).
 

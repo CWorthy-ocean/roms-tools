@@ -3096,7 +3096,7 @@ class ERA5Dataset(LatLonDataset):
 
     climatology: bool = False
     read_pair: bool = False
-    """Also read sea level pressure, as ``pair`` in millibar (Rutgers ROMS ``Pair``)."""
+    """Also read sea level pressure, as ``pair`` in millibar (myroms ``Pair``)."""
 
     # Fallback pressure, in hPa, when the source carries no pressure field. This
     # was the value hardcoded for every point and every time step before ERA5's

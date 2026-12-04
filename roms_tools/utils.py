@@ -1210,7 +1210,7 @@ def save_datasets(
     format: NetCDFFormat = DEFAULT_NETCDF_FORMAT,
     serialize_dask: bool = False,
     show_progress: bool = True,
-    convention: Literal["ucla", "rutgers"] = "ucla",
+    convention: Literal["ucla", "myroms"] = "ucla",
 ):
     """Save the list of datasets to NetCDF files.
 
@@ -1264,9 +1264,9 @@ def save_datasets(
         write -- where the dask bar is misleading and collides with the source's
         own per-chunk prints. Purely cosmetic: it decides whether a bar is drawn,
         never how the write is scheduled.
-    convention : {"ucla", "rutgers"}, optional
-        ROMS convention of the files. For ``"rutgers"``, the ``abs_time`` and ``month``
-        coordinates are dropped: Rutgers ROMS takes the first 1-D variable whose name
+    convention : {"ucla", "myroms"}, optional
+        ROMS convention of the files. For ``"myroms"``, the ``abs_time`` and ``month``
+        coordinates are dropped: myroms takes the first 1-D variable whose name
         contains "time" as the time record of a file, so ``abs_time`` would hide the
         ``cycle_length`` of a climatology. Defaults to ``"ucla"``.
 
@@ -1311,7 +1311,7 @@ def save_datasets(
                     else:
                         da.encoding["dtype"] = "float64"
 
-    if convention == "rutgers":
+    if convention == "myroms":
         dataset_list = [
             ds.drop_vars(["abs_time", "month"], errors="ignore") for ds in dataset_list
         ]

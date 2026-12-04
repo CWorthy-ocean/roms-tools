@@ -2257,36 +2257,36 @@ class TestBoundaryForcingWrapper:
             xr.testing.assert_allclose(original.ds, reloaded.ds)
 
 
-def test_rutgers_convention(use_dask, tmp_path):
+def test_myroms_convention(use_dask, tmp_path):
     kwargs = _coarse_glorys_kwargs(use_dask)
     bf = BoundaryForcingSource(**kwargs)
-    bf_rutgers = BoundaryForcing(**kwargs, convention="rutgers")
-    ds = bf_rutgers.physics.ds
+    bf_myroms = BoundaryForcing(**kwargs, convention="myroms")
+    ds = bf_myroms.physics.ds
 
     xr.testing.assert_allclose(ds.drop_attrs(), bf.ds.drop_attrs())
     assert ds["bry_time"].attrs["units"] == "days since 2000-01-01 00:00:00"
     for var_name in ds.data_vars:
         assert ds[var_name].attrs["time"] == "bry_time"
 
-    # abs_time is dropped from the file, which Rutgers ROMS would read as the time
-    bry_path = bf_rutgers.save(tmp_path / "bry.nc", group=False)[0][0]
+    # abs_time is dropped from the file, which myroms would read as the time
+    bry_path = bf_myroms.save(tmp_path / "bry.nc", group=False)[0][0]
     with xr.open_dataset(bry_path, decode_times=False) as saved:
         assert "abs_time" not in saved and "month" not in saved
     assert "abs_time" in ds.coords
 
     filepath = tmp_path / "bf.yaml"
-    bf_rutgers.to_yaml(filepath)
-    assert BoundaryForcing.from_yaml(filepath, use_dask=use_dask) == bf_rutgers
+    bf_myroms.to_yaml(filepath)
+    assert BoundaryForcing.from_yaml(filepath, use_dask=use_dask) == bf_myroms
 
 
-def test_rutgers_convention_errors(use_dask):
+def test_myroms_convention_errors(use_dask):
     kwargs = _coarse_glorys_kwargs(use_dask)
-    with pytest.raises(ValueError, match="must be 'ucla' or 'rutgers'"):
-        BoundaryForcingSource(**kwargs, convention="Rutgers")
+    with pytest.raises(ValueError, match="must be 'ucla' or 'myroms'"):
+        BoundaryForcingSource(**kwargs, convention="Myroms")
     with pytest.raises(ValueError, match="does not support BGC sources"):
         BoundaryForcing(
             **kwargs,
-            convention="rutgers",
+            convention="myroms",
             bgc_sources=[{"source": {"name": "constants", "constants": {"NO3": 24.0}}}],
             bgc_model=BGCMarbl,
         )

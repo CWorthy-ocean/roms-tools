@@ -49,7 +49,7 @@ def test_sigma_stretch():
 @pytest.mark.parametrize(
     "vstretching, theta_s, theta_b, expected",
     [
-        # Cs_r for N = 5 from Rutgers ROMS set_scoord.F
+        # Cs_r for N = 5 from myroms set_scoord.F
         (1, 4.5, 0.95, [-0.966713, -0.835826, -0.480212, -0.129113, -0.015680]),
         (2, 5.0, 0.4, [-0.845328, -0.454989, -0.180037, -0.044655, -0.002771]),
         (3, 0.65, 0.58, [-0.880325, -0.656024, -0.480223, -0.302246, -0.089888]),
@@ -57,7 +57,7 @@ def test_sigma_stretch():
         (5, 5.0, 2.0, [-0.578471, -0.114358, -0.017609, -0.001017, -0.000019]),
     ],
 )
-def test_sigma_stretch_matches_rutgers_roms(vstretching, theta_s, theta_b, expected):
+def test_sigma_stretch_matches_myroms_roms(vstretching, theta_s, theta_b, expected):
     cs, _ = sigma_stretch(theta_s, theta_b, 5, "r", vstretching)
     np.testing.assert_allclose(cs, expected, atol=1e-6)
 

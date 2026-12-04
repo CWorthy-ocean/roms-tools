@@ -2276,7 +2276,7 @@ class TestRiverForcingTotalDischargeMode:
         assert np.allclose(dic_vals[:, flowing_col], 20.0)
 
 
-def test_rutgers_convention(iceland_test_grid, multi_cell_indices, tmp_path):
+def test_myroms_convention(iceland_test_grid, multi_cell_indices, tmp_path):
     kwargs = {
         "grid": iceland_test_grid,
         "start_time": datetime(1998, 1, 1),
@@ -2284,18 +2284,18 @@ def test_rutgers_convention(iceland_test_grid, multi_cell_indices, tmp_path):
         "indices": multi_cell_indices,
     }
     ds = RiverForcing(**kwargs).ds
-    river_forcing = RiverForcing(**kwargs, convention="rutgers")
-    ds_rutgers = river_forcing.ds
+    river_forcing = RiverForcing(**kwargs, convention="myroms")
+    ds_myroms = river_forcing.ds
 
     # each source is on the face between a river cell and an ocean cell, with positive
     # transport when the ocean cell is on the positive side
     mask = iceland_test_grid.ds.mask_rho.values
     river_index = ds["river_index"].values
     for i, j, direction, transport in zip(
-        ds_rutgers["river_Xposition"].values.astype(int),
-        ds_rutgers["river_Eposition"].values.astype(int),
-        ds_rutgers["river_direction"].values,
-        ds_rutgers["river_transport"].isel(river_time=0).values,
+        ds_myroms["river_Xposition"].values.astype(int),
+        ds_myroms["river_Eposition"].values.astype(int),
+        ds_myroms["river_direction"].values,
+        ds_myroms["river_transport"].isel(river_time=0).values,
     ):
         if direction == 0:
             negative_side, positive_side = (j, i - 1), (j, i)
@@ -2311,38 +2311,38 @@ def test_rutgers_convention(iceland_test_grid, multi_cell_indices, tmp_path):
     # the sources of each river carry its discharge through its cells
     river_fraction = ds["river_fraction"].values
     for name, nriver in zip(ds["river_name"].values, ds["nriver"].values):
-        is_river = ds_rutgers["river_name"] == str(name)
+        is_river = ds_myroms["river_name"] == str(name)
         np.testing.assert_allclose(
-            abs(ds_rutgers["river_transport"].where(is_river)).sum("river"),
+            abs(ds_myroms["river_transport"].where(is_river)).sum("river"),
             ds["river_volume"].sel(nriver=nriver)
             * river_fraction[river_index == nriver].sum(),
         )
 
-    np.testing.assert_allclose(ds_rutgers["river_Vshape"].sum("s_rho"), 1)
-    assert ds_rutgers["river_temp"].dims == ("river_time", "s_rho", "river")
-    # climatology, cycled from TIME_REF in Rutgers ROMS
-    assert ds_rutgers["river_time"].attrs["units"] == "days"
-    assert ds_rutgers["river_time"].attrs["cycle_length"] == 365.25
-    assert ds_rutgers["river_transport"].attrs["time"] == "river_time"
+    np.testing.assert_allclose(ds_myroms["river_Vshape"].sum("s_rho"), 1)
+    assert ds_myroms["river_temp"].dims == ("river_time", "s_rho", "river")
+    # climatology, cycled from TIME_REF in myroms
+    assert ds_myroms["river_time"].attrs["units"] == "days"
+    assert ds_myroms["river_time"].attrs["cycle_length"] == 365.25
+    assert ds_myroms["river_transport"].attrs["time"] == "river_time"
 
-    # abs_time and month are dropped from the file, which Rutgers ROMS would read as
+    # abs_time and month are dropped from the file, which myroms would read as
     # the time (and so miss river_time's cycle_length)
     rivers_path = river_forcing.save(tmp_path / "rivers.nc")[0]
     with xr.open_dataset(rivers_path, decode_times=False) as saved:
         assert "abs_time" not in saved and "month" not in saved
         assert saved["river_time"].attrs["cycle_length"] == 365.25
-    assert "abs_time" in ds_rutgers.coords and "month" in ds_rutgers.coords
+    assert "abs_time" in ds_myroms.coords and "month" in ds_myroms.coords
 
     with pytest.raises(NotImplementedError):
         river_forcing.plot()
 
     filepath = tmp_path / "river_forcing.yaml"
     river_forcing.to_yaml(filepath)
-    xr.testing.assert_identical(RiverForcing.from_yaml(filepath).ds, ds_rutgers)
+    xr.testing.assert_identical(RiverForcing.from_yaml(filepath).ds, ds_myroms)
 
 
-def test_rutgers_convention_domain_edge():
-    """Rutgers ROMS sources can't be on the outermost rows and columns, so rivers are
+def test_myroms_convention_domain_edge():
+    """Sources for myroms can't be on the outermost rows and columns, so rivers are
     only placed next to ocean cells inside the domain.
     """
     grid = Grid(
@@ -2357,16 +2357,16 @@ def test_rutgers_convention_domain_edge():
     }
     RiverForcing(**kwargs)
     with pytest.raises(ValueError, match="not located on the coast"):
-        RiverForcing(**kwargs, convention="rutgers")
+        RiverForcing(**kwargs, convention="myroms")
 
 
-def test_rutgers_convention_errors(iceland_test_grid):
+def test_myroms_convention_errors(iceland_test_grid):
     kwargs = {
         "grid": iceland_test_grid,
         "start_time": datetime(1998, 1, 1),
         "end_time": datetime(1998, 3, 1),
     }
-    with pytest.raises(ValueError, match="must be 'ucla' or 'rutgers'"):
-        RiverForcing(**kwargs, convention="Rutgers")
+    with pytest.raises(ValueError, match="must be 'ucla' or 'myroms'"):
+        RiverForcing(**kwargs, convention="Myroms")
     with pytest.raises(ValueError, match="does not support BGC tracers"):
-        RiverForcing(**kwargs, convention="rutgers", include_bgc=True)
+        RiverForcing(**kwargs, convention="myroms", include_bgc=True)

@@ -1177,8 +1177,10 @@ def test_save_rutgers_convention_straddling_grid(tmp_path):
 
 
 def test_add_classic_grid_variables_antimeridian():
-    """lon_psi is averaged across the antimeridian of a grid in -180..180."""
-    grid = Grid(nx=4, ny=4, size_x=300, size_y=300, center_lon=180, center_lat=50, N=3)
+    """lon_psi is averaged across the antimeridian of a rotated grid in -180..180."""
+    grid = Grid(
+        nx=15, ny=25, size_x=800, size_y=1200, center_lon=179.9, center_lat=10, rot=-70
+    )
     lon = grid.ds.lon_rho
     ds = grid.ds.assign(lon_rho=xr.where(lon > 180, lon - 360, lon))
     lon_psi = add_classic_grid_variables(ds).lon_psi.values

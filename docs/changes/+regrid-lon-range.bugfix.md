@@ -1,0 +1,1 @@
+`ROMSOutput.regrid` builds its target longitude axis over the domain itself when the grid file stores a domain across the longitude seam of its convention, such as an antimeridian domain in [-180, 180). Such domains previously produced a global target axis that was almost entirely NaN; the regridded result now matches the same domain stored in [0, 360).

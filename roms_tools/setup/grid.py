@@ -5,14 +5,21 @@ import os
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Literal, TypeVar
+from typing import Any, TypeVar
 
 import numpy as np
 import xarray as xr
 import yaml
 from matplotlib.axes import Axes
 
-from roms_tools.constants import MAXIMUM_GRID_SIZE, R_EARTH
+from roms_tools.constants import (
+    MAXIMUM_GRID_SIZE,
+    R_EARTH,
+    UCLA_VSTRETCHING,
+    UCLA_VTRANSFORM,
+    Convention,
+    validate_convention,
+)
 from roms_tools.plot import plot
 from roms_tools.setup.mask import add_mask, add_velocity_masks
 from roms_tools.setup.topography import add_topography
@@ -199,8 +206,13 @@ class Grid:
             self.theta_s = 5.0 if self.theta_s is None else self.theta_s
             self.theta_b = 2.0 if self.theta_b is None else self.theta_b
             self.hc = 300.0 if self.hc is None else self.hc
-            self.vtransform = self.vtransform or 2
-            self.vstretching = self.vstretching or 4
+            self.vtransform = (
+                UCLA_VTRANSFORM if self.vtransform is None else self.vtransform
+            )
+            self.vstretching = (
+                UCLA_VSTRETCHING if self.vstretching is None else self.vstretching
+            )
+            _check_vertical_options(self.vtransform, self.vstretching)
 
             self._input_checks()
 
@@ -445,14 +457,13 @@ class Grid:
         hc = self.hc if hc is None else hc
         vtransform = self.vtransform if vtransform is None else vtransform
         vstretching = self.vstretching if vstretching is None else vstretching
-        if vtransform not in [1, 2] or vstretching not in [1, 2, 3, 4, 5]:
-            raise ValueError("vtransform must be 1 or 2, and vstretching 1 to 5.")
+        _check_vertical_options(vtransform, vstretching)
 
         if vtransform == 1:
             # ROMS uses hc = min(hmin, Tcline) with Vtransform 1
             min_depth = max(float(self.ds.h.min()), 0.0)
             if hc > min_depth:
-                logging.info(
+                logging.warning(
                     f"Using hc = {min_depth} (the minimum depth) since vtransform = 1."
                 )
                 hc = min_depth
@@ -508,8 +519,8 @@ class Grid:
             ds.attrs["hc"] = np.float32(hc)
             # only recorded if they differ from UCLA-ROMS's
             for name, value, default in [
-                ("Vtransform", vtransform, 2),
-                ("Vstretching", vstretching, 4),
+                ("Vtransform", vtransform, UCLA_VTRANSFORM),
+                ("Vstretching", vstretching, UCLA_VSTRETCHING),
             ]:
                 if value == default:
                     ds.attrs.pop(name, None)
@@ -720,7 +731,7 @@ class Grid:
         self,
         filepath: str | Path,
         format: NetCDFFormat = DEFAULT_NETCDF_FORMAT,
-        convention: Literal["ucla", "myroms"] = "ucla",
+        convention: Convention = "ucla",
     ) -> None:
         """Save the grid information to a NetCDF file.
 
@@ -738,8 +749,7 @@ class Grid:
         List[Path]
             A list of Path objects for the filenames that were saved.
         """
-        if convention not in ["ucla", "myroms"]:
-            raise ValueError("`convention` must be 'ucla' or 'myroms'.")
+        validate_convention(convention)
 
         # Ensure filepath is a Path object
         filepath = Path(filepath)
@@ -865,8 +875,17 @@ class Grid:
                 "and 4) with the vertical coordinate parameters and convention='myroms' to "
                 "the forcing classes; ROMS-Tools writes UCLA-ROMS inputs by default."
             )
-        grid.vtransform = vtransform or int(grid.ds.attrs.get("Vtransform", 2))
-        grid.vstretching = vstretching or int(grid.ds.attrs.get("Vstretching", 4))
+        grid.vtransform = (
+            int(grid.ds.attrs.get("Vtransform", UCLA_VTRANSFORM))
+            if vtransform is None
+            else vtransform
+        )
+        grid.vstretching = (
+            int(grid.ds.attrs.get("Vstretching", UCLA_VSTRETCHING))
+            if vstretching is None
+            else vstretching
+        )
+        _check_vertical_options(grid.vtransform, grid.vstretching)
 
         # Check if vertical coordinates already exist
         if all(var in grid.ds for var in ["Cs_r", "Cs_w"]):
@@ -1494,6 +1513,11 @@ class Grid:
         new = copy.copy(self)  # shallow copy of metadata
         new.ds = ds
         return new
+
+
+def _check_vertical_options(vtransform, vstretching):
+    if vtransform not in [1, 2] or vstretching not in [1, 2, 3, 4, 5]:
+        raise ValueError("vtransform must be 1 or 2, and vstretching 1 to 5.")
 
 
 def _rotate(coords, rot):

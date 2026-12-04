@@ -1,7 +1,12 @@
 import numpy as np
 import xarray as xr
 
-from roms_tools.constants import UPPER_BOUND_THETA_B, UPPER_BOUND_THETA_S
+from roms_tools.constants import (
+    UCLA_VSTRETCHING,
+    UCLA_VTRANSFORM,
+    UPPER_BOUND_THETA_B,
+    UPPER_BOUND_THETA_S,
+)
 from roms_tools.utils import (
     interpolate_from_rho_to_u,
     interpolate_from_rho_to_v,
@@ -9,7 +14,7 @@ from roms_tools.utils import (
 )
 
 
-def compute_cs(sigma, theta_s, theta_b, vstretching=4):
+def compute_cs(sigma, theta_s, theta_b, vstretching=UCLA_VSTRETCHING):
     """Compute the S-coordinate stretching curves for the ROMS vertical stretching
     function ``Vstretching`` (see myroms ``set_scoord.F``). UCLA-ROMS uses
     ``Vstretching = 4`` (Shchepetkin and McWilliams, 2009).
@@ -69,7 +74,7 @@ def compute_cs(sigma, theta_s, theta_b, vstretching=4):
     return C
 
 
-def sigma_stretch(theta_s, theta_b, N, type, vstretching=4):
+def sigma_stretch(theta_s, theta_b, N, type, vstretching=UCLA_VSTRETCHING):
     """Compute sigma and stretching curves based on the type and parameters.
 
     Parameters
@@ -119,7 +124,7 @@ def sigma_stretch(theta_s, theta_b, N, type, vstretching=4):
     return cs, sigma
 
 
-def compute_depth(zeta, h, hc, cs, sigma, vtransform=2):
+def compute_depth(zeta, h, hc, cs, sigma, vtransform=UCLA_VTRANSFORM):
     """Compute the depth at different sigma levels.
 
     Parameters
@@ -174,7 +179,12 @@ def get_vertical_coordinate(grid_ds, depth_type="layer"):
         raise ValueError(
             f"Invalid depth_type: {depth_type}. Choose 'layer' or 'interface'."
         )
-    return Cs, sigma, grid_ds.attrs["hc"], grid_ds.attrs.get("Vtransform", 2)
+    return (
+        Cs,
+        sigma,
+        grid_ds.attrs["hc"],
+        grid_ds.attrs.get("Vtransform", UCLA_VTRANSFORM),
+    )
 
 
 def compute_depth_coordinates(

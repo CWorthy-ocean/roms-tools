@@ -11,6 +11,7 @@ import xarray as xr
 from matplotlib.axes import Axes
 
 from roms_tools import Grid
+from roms_tools.constants import Convention, validate_convention
 from roms_tools.datasets.lat_lon_datasets import (
     CESMBGCDataset,
     GLODAPv2BGCDataset,
@@ -407,7 +408,7 @@ class InitialConditionsSource:
     source."""
     extrap_kwargs: dict | None = None
     """Method-specific options for ``extrap_method``. Applies only to lat/lon sources."""
-    convention: Literal["ucla", "myroms"] = "ucla"
+    convention: Convention = "ucla"
     """ROMS version the initial conditions are written for."""
     bottom_fill_blend_m: float = BOTTOM_FILL_BLEND_M
     """Blend length (m) below the source bottom, over which a tracer in a cell deeper than
@@ -1049,10 +1050,10 @@ class InitialConditionsSource:
         return processed_fields
 
     def _input_checks(self):
+        get_vertical_coordinate(self.grid.ds)  # fail early if the grid has none
         if self.type not in ("physics", "bgc"):
             raise ValueError(f"`type` must be 'physics' or 'bgc', got {self.type!r}.")
-        if self.convention not in ["ucla", "myroms"]:
-            raise ValueError("`convention` must be 'ucla' or 'myroms'.")
+        validate_convention(self.convention)
         if self.convention == "myroms" and self.type == "bgc":
             raise ValueError("convention='myroms' supports type='physics' only.")
 
@@ -2051,7 +2052,7 @@ class InitialConditions:
     """xESMF destination extrapolation used on the default no-prefill path."""
     extrap_kwargs: dict | None = None
     """Method-specific options for ``extrap_method``."""
-    convention: Literal["ucla", "myroms"] = "ucla"
+    convention: Convention = "ucla"
     """ROMS version the initial conditions are written for."""
     bottom_fill_blend_m: float = BOTTOM_FILL_BLEND_M
     """Blend length (m) below the source bottom; see :class:`InitialConditionsSource`."""

@@ -2430,6 +2430,13 @@ def test_myroms_convention_domain_edge():
     with pytest.raises(ValueError, match="not located on the coast"):
         RiverForcing(**kwargs, convention="myroms")
 
+    # an edge land cell whose ocean neighbor is interior would give a boundary face
+    grid.ds["mask_rho"][5, 0] = 0
+    kwargs["indices"] = {"Thjorsa": [(5, 0)]}
+    RiverForcing(**kwargs)
+    with pytest.raises(ValueError, match="not located on the coast"):
+        RiverForcing(**kwargs, convention="myroms")
+
 
 def test_myroms_convention_errors(myroms_kwargs):
     with pytest.raises(ValueError, match="must be 'ucla' or 'myroms'"):

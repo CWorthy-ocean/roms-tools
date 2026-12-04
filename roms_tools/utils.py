@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from roms_tools.constants import R_EARTH
+from roms_tools.constants import R_EARTH, Convention, validate_convention
 
 
 @contextlib.contextmanager
@@ -1210,7 +1210,7 @@ def save_datasets(
     format: NetCDFFormat = DEFAULT_NETCDF_FORMAT,
     serialize_dask: bool = False,
     show_progress: bool = True,
-    convention: Literal["ucla", "myroms"] = "ucla",
+    convention: Convention = "ucla",
 ):
     """Save the list of datasets to NetCDF files.
 
@@ -1311,8 +1311,7 @@ def save_datasets(
                     else:
                         da.encoding["dtype"] = "float64"
 
-    if convention not in ["ucla", "myroms"]:
-        raise ValueError("`convention` must be 'ucla' or 'myroms'.")
+    validate_convention(convention)
     if convention == "myroms":
         dataset_list = [
             ds.drop_vars(["abs_time", "month"], errors="ignore") for ds in dataset_list

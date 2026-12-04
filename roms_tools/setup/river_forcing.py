@@ -13,7 +13,11 @@ from dask.diagnostics import ProgressBar
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from roms_tools import Grid
-from roms_tools.constants import MAX_DISTINCT_COLORS
+from roms_tools.constants import (
+    MAX_DISTINCT_COLORS,
+    Convention,
+    validate_convention,
+)
 from roms_tools.datasets.lat_lon_datasets import (
     ERA5Dataset,
     resolve_era5_source,
@@ -689,7 +693,7 @@ class RiverForcing:
     discharge. ``None`` uses the source dataset's ``MIN_DISCHARGE_M3S``; 0
     disables it. See ``_resolve_min_discharge``."""
 
-    convention: Literal["ucla", "myroms"] = "ucla"
+    convention: Convention = "ucla"
     """ROMS version the river forcing is written for."""
 
     myroms_point_source: Literal["LwSrc", "LuvSrc"] | None = None
@@ -807,8 +811,7 @@ class RiverForcing:
                 f'Invalid convert_to_climatology "{self.convert_to_climatology}". '
                 f"Valid options: {', '.join(VALID_CONVERT_TO_CLIMATOLOGY)}."
             )
-        if self.convention not in ["ucla", "myroms"]:
-            raise ValueError("`convention` must be 'ucla' or 'myroms'.")
+        validate_convention(self.convention)
         if self.convention == "myroms":
             if self.include_bgc:
                 raise ValueError("convention='myroms' does not support BGC tracers.")
@@ -2155,9 +2158,10 @@ class RiverForcing:
             ("temp", "river runoff potential temperature"),
             ("salt", "river runoff salinity"),
         ]:
+            n_time, n_river = tracers[name].shape
             ds_myroms[f"river_{name}"] = (
                 dims,
-                np.repeat(tracers[name][:, np.newaxis, :], N, axis=1),
+                np.broadcast_to(tracers[name][:, np.newaxis, :], (n_time, N, n_river)),
             )
             ds_myroms[f"river_{name}"].attrs = {"long_name": long_name}
         ds_myroms["river_temp"].attrs["units"] = "Celsius"

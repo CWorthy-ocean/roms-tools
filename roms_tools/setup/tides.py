@@ -2,12 +2,12 @@ import importlib.metadata
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
 
 import numpy as np
 import xarray as xr
 
 from roms_tools import Grid
+from roms_tools.constants import Convention, validate_convention
 from roms_tools.datasets.lat_lon_datasets import TPXOManager
 from roms_tools.plot import plot
 from roms_tools.processing_methods import RegridConfig, _xesmf_available
@@ -185,7 +185,7 @@ class TidalForcing:
     masked. Ignored when ``prefill`` is set or on the scipy path."""
     extrap_kwargs: dict | None = None
     """Method-specific options for ``extrap_method``."""
-    convention: Literal["ucla", "myroms"] = "ucla"
+    convention: Convention = "ucla"
     """ROMS version the tidal forcing is written for."""
 
     ds: xr.Dataset = field(init=False, repr=False)
@@ -342,8 +342,7 @@ class TidalForcing:
             raise ValueError("`source` must include a 'path'.")
         if self.ntides > 15:
             raise ValueError("`ntides` must be at most 15.")
-        if self.convention not in ["ucla", "myroms"]:
-            raise ValueError("`convention` must be 'ucla' or 'myroms'.")
+        validate_convention(self.convention)
 
     def _get_data(self):
         """Loads tidal forcing data based on the specified source."""

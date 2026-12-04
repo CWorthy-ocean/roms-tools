@@ -240,6 +240,24 @@ def test_bgc_constants_source(use_dask):
         assert np.allclose(bf.ds[f"Lig_{d}"].values, 3.0 * 3.0e-3)
 
 
+def test_no_vertical_coordinate_raises_before_loading(monkeypatch, use_dask):
+    grid = _small_bgc_grid()
+    grid.ds = grid.ds.drop_vars(["Cs_r", "Cs_w"])
+
+    def fail(self):
+        raise AssertionError("source was loaded")
+
+    monkeypatch.setattr(BoundaryForcingSource, "_get_data", fail)
+    with pytest.raises(ValueError, match="no vertical coordinate"):
+        BoundaryForcingSource(
+            grid=grid,
+            start_time=datetime(2021, 6, 29),
+            end_time=datetime(2021, 6, 30),
+            source={"name": "GLORYS", "path": "unused.nc"},
+            use_dask=use_dask,
+        )
+
+
 def test_bgc_constants_source_requires_mapping(use_dask):
     with pytest.raises(ValueError, match="non-empty 'constants' mapping"):
         BoundaryForcingSource(

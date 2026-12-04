@@ -3181,10 +3181,10 @@ class ERA5Dataset(LatLonDataset):
         updates[vn["d2m"]] = ds[vn["d2m"]] - 273.15
 
         # Sea level pressure, if requested, as its own variable in millibar
-        pair_name = self.opt_var_names.get("pair")
+        pair_name = self.opt_var_names.pop("pair", None)
         if pair_name is not None and pair_name in ds:
             updates["pair"] = ds[pair_name] / 100
-            self.opt_var_names = {**self.opt_var_names, "pair": "pair"}
+            vn["pair"] = "pair"
 
         # Apply all scalar transforms in one lazy assign
         ds = ds.assign(updates)
@@ -3219,15 +3219,11 @@ class ERA5Dataset(LatLonDataset):
             # The pressure fields have served their purpose; drop them so nothing
             # downstream tries to regrid or write them.
             pressure_vars = [
-                name
-                for key, name in self.opt_var_names.items()
-                if key != "pair" and name in ds.data_vars
+                name for name in self.opt_var_names.values() if name in ds.data_vars
             ]
             if pressure_vars:
                 ds = ds.drop_vars(pressure_vars)
-            self.opt_var_names = {
-                k: v for k, v in self.opt_var_names.items() if k == "pair"
-            }
+            self.opt_var_names = {}
 
             # Update var_names
             self.var_names = {

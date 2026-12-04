@@ -3,13 +3,14 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, cast
+from typing import cast
 
 import matplotlib.pyplot as plt
 import numpy as np
 import xarray as xr
 
 from roms_tools import Grid
+from roms_tools.constants import Convention, validate_convention
 from roms_tools.datasets.lat_lon_datasets import (
     CESMBGCDataset,
     GLODAPv2BGCDataset,
@@ -328,7 +329,7 @@ class BoundaryForcingSource:
     treated as ``"inverse_dist"``. Ignored when ``prefill`` is set."""
     extrap_kwargs: dict | None = None
     """Method-specific options for ``extrap_method`` (e.g. ``num_src_pnts``/``dist_exponent``)."""
-    convention: Literal["ucla", "myroms"] = "ucla"
+    convention: Convention = "ucla"
     """ROMS version the boundary forcing is written for."""
     bottom_fill_blend_m: float = BOTTOM_FILL_BLEND_M
     """Blend length (m) below the source bottom, over which a tracer in a cell deeper than
@@ -1121,6 +1122,8 @@ class BoundaryForcingSource:
                 "Both `start_time` and `end_time` must be provided together as datetime objects or both should be None."
             )
 
+        get_vertical_coordinate(self.grid.ds)  # fail early if the grid has none
+
         if self.start_time is None and self.end_time is None:
             logging.warning(
                 "Both `start_time` and `end_time` are None. No time filtering will be applied to the source data."
@@ -1132,8 +1135,7 @@ class BoundaryForcingSource:
         if self.type not in {"physics", "bgc"}:
             raise ValueError("`type` must be either 'physics' or 'bgc'.")
 
-        if self.convention not in ["ucla", "myroms"]:
-            raise ValueError("`convention` must be 'ucla' or 'myroms'.")
+        validate_convention(self.convention)
         if self.convention == "myroms" and self.type == "bgc":
             raise ValueError("convention='myroms' supports type='physics' only.")
 
@@ -2028,7 +2030,7 @@ class BoundaryForcing:
     bgc_interpolation_method: str = "depth"
     """Wrapper-level default vertical interpolation method for BGC tracers;
     overridden per-source by that source's own entry in ``bgc_sources``."""
-    convention: Literal["ucla", "myroms"] = "ucla"
+    convention: Convention = "ucla"
     """ROMS version the boundary forcing is written for."""
 
     # `compare=False`: these hold constituent `BoundaryForcingSource` objects,

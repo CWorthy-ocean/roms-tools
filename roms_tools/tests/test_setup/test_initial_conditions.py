@@ -357,6 +357,24 @@ def test_wrapper_yaml_does_not_embed_physics_and_builds_it_once(
         InitialConditions.from_yaml(solo)
 
 
+def test_no_vertical_coordinate_raises_before_loading(
+    example_grid, monkeypatch, use_dask
+):
+    example_grid.ds = example_grid.ds.drop_vars(["Cs_r", "Cs_w"])
+
+    def fail(self, *args, **kwargs):
+        raise AssertionError("source was loaded")
+
+    monkeypatch.setattr(InitialConditionsSource, "_get_data", fail)
+    with pytest.raises(ValueError, match="no vertical coordinate"):
+        InitialConditionsSource(
+            grid=example_grid,
+            ini_time=datetime(2021, 6, 29),
+            source={"name": "GLORYS", "path": "unused.nc"},
+            use_dask=use_dask,
+        )
+
+
 def test_overlapping_bgc_sources_raises(example_grid, use_dask):
     """Two bgc sources supplying the same tracer must raise, not silently pick
     a winner -- the cheapest repro is two "constants" sources with the same

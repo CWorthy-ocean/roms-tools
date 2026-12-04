@@ -776,6 +776,21 @@ def test_invalid_theta_s_value():
         )
 
 
+@pytest.mark.parametrize("kwargs", [{"vstretching": 6}, {"vtransform": 0}])
+def test_invalid_vtransform_vstretching(kwargs):
+    """Invalid options raise instead of silently falling back to the defaults."""
+    with pytest.raises(ValueError, match="vtransform must be 1 or 2"):
+        Grid(
+            nx=2,
+            ny=2,
+            size_x=500,
+            size_y=1000,
+            center_lon=0,
+            center_lat=55,
+            **kwargs,
+        )
+
+
 def test_invalid_theta_b_value():
     """Test the validation of the theta_b value."""
     with pytest.raises(ValueError):

@@ -3,12 +3,13 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import numpy as np
 import xarray as xr
 
 from roms_tools import Grid
+from roms_tools.constants import Convention, validate_convention
 from roms_tools.datasets.curvilinear_datasets import (
     DEFAULT_CONUS404_PATH,
     CONUS404Dataset,
@@ -270,7 +271,7 @@ class SurfaceForcing:
     ``"inverse_dist"``. Ignored when a ``prefill`` is set or on the scipy path."""
     extrap_kwargs: dict | None = None
     """Method-specific keyword arguments for ``extrap_method``."""
-    convention: Literal["ucla", "myroms"] = "ucla"
+    convention: Convention = "ucla"
     """ROMS version the surface forcing is written for."""
 
     ds: xr.Dataset = field(init=False, repr=False)
@@ -570,8 +571,7 @@ class SurfaceForcing:
                     "When 'name' is 'SODA', monthly `dic` and `talk` data is expected. 'climatology' must be 'False'"
                 )
 
-        if self.convention not in ["ucla", "myroms"]:
-            raise ValueError("`convention` must be 'ucla' or 'myroms'.")
+        validate_convention(self.convention)
         if self.convention == "myroms":
             if self.type == "bgc" or (
                 self.type == "restoring" and list(self.restoring_forces) != ["sss"]
@@ -673,7 +673,7 @@ class SurfaceForcing:
             data.ds[vn["qair"]] = 100 * relative_humidity_from_specific_humidity(
                 data.ds[vn["qair"]],
                 data.ds[vn["Tair"]],
-                data.ds[data.opt_var_names["pair"]],
+                data.ds[data.var_names["pair"]],
             )
 
         self._set_variable_info(data)

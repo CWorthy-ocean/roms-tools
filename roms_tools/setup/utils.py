@@ -26,7 +26,7 @@ from scipy.spatial import cKDTree
 # Must precede the ``cache=True`` kernels below: numba picks the cache location
 # when the decorator runs.
 import roms_tools._numba_cache  # noqa: F401
-from roms_tools.constants import R_EARTH
+from roms_tools.constants import R_EARTH, UCLA_VSTRETCHING, UCLA_VTRANSFORM
 
 # Re-exported from the single-source-of-truth ``processing_methods`` module so that
 # existing ``from roms_tools.setup.utils import ...`` call sites keep working.
@@ -2462,7 +2462,8 @@ def find_coastal_cells(mask: np.ndarray, interior_only: bool = False) -> np.ndar
         2D array of shape (eta_rho, xi_rho) where 1=ocean and 0=land.
     interior_only : bool, optional
         Whether to count only ocean cells inside the domain, not on its outer rows
-        and columns (as for myroms point sources). Defaults to False.
+        and columns (as for myroms point sources), and to exclude land cells on
+        those rows and columns. Defaults to False.
 
     Returns
     -------
@@ -2478,7 +2479,11 @@ def find_coastal_cells(mask: np.ndarray, interior_only: bool = False) -> np.ndar
 
     kernel = np.array([[0, 1, 0], [1, 0, 1], [0, 1, 0]])
     faces = convolve(ocean, kernel, mode="constant", cval=0.0)
-    return (1 - mask) * (faces > 0)
+    coastal = (1 - mask) * (faces > 0)
+    if interior_only:
+        coastal[[0, -1], :] = 0
+        coastal[:, [0, -1]] = 0
+    return coastal
 
 
 def build_kdtree_from_latlon(lat, lon):
@@ -3234,10 +3239,17 @@ def pop_grid_data(grid_data: dict[str, Any]) -> dict[str, Any]:
     for key in ("ds", "straddle", "verbose"):
         grid_data.pop(key, None)
     # Vtransform and Vstretching are only recorded if they differ from UCLA-ROMS's
-    for key, default in [("vtransform", 2), ("vstretching", 4)]:
+    for key, default in [
+        ("vtransform", UCLA_VTRANSFORM),
+        ("vstretching", UCLA_VSTRETCHING),
+    ]:
         if grid_data.get(key) in (None, default):
             grid_data.pop(key, None)
     return grid_data
+
+
+# Fields only recorded for myroms, so UCLA-ROMS YAML is unchanged
+_OMIT_IF_DEFAULT = {"convention": "ucla", "myroms_point_source": None}
 
 
 def to_dict(forcing_object, exclude: list[str] | None = None) -> dict:
@@ -3297,10 +3309,7 @@ def to_dict(forcing_object, exclude: list[str] | None = None) -> dict:
             continue
 
         value = getattr(forcing_object, name)
-        # only recorded for myroms, so UCLA-ROMS YAML is unchanged
-        if (name == "convention" and value == "ucla") or (
-            name == "myroms_point_source" and value is None
-        ):
+        if name in _OMIT_IF_DEFAULT and value == _OMIT_IF_DEFAULT[name]:
             continue
 
         if name in {"source", "bgc_source"}:

@@ -1167,7 +1167,7 @@ def save_datasets(
     format: NetCDFFormat = DEFAULT_NETCDF_FORMAT,
     serialize_dask: bool = False,
     show_progress: bool = True,
-    convention: str = "ucla",
+    convention: Literal["ucla", "rutgers"] = "ucla",
 ):
     """Save the list of datasets to NetCDF files.
 

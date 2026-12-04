@@ -128,9 +128,11 @@ class SurfaceForcing:
           - "time_resolution" (str, optional): Only for ``"GLORYS"`` restoring, whose
             ``path`` must point to daily GLORYS files. ``"monthly"`` (default) uses
             calendar-month means of the daily records, stamped at the midpoint of
-            each month. An incomplete first or last month (e.g. files staged only
-            for the run window plus a day) keeps its days as daily records; the
-            records read must be consecutive days, with no gaps or repeated dates.
+            each month. A first or last month keeps its days as daily records
+            when the files do not cover it completely (e.g. files staged only for
+            the run window plus a day), or when its mid-month record would not
+            reach a padded ``start_time`` or ``end_time``; the records read must
+            be consecutive days, with no gaps or repeated dates.
             ``"daily"`` uses the daily records as they are.
 
     type : str

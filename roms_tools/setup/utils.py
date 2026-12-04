@@ -625,6 +625,9 @@ def cycle_to_times(
             )
         source = da
         query = np.clip(target, src.min(), src.max())  # hold the ends
+    # Interpolate in float64: xarray >= 2026.12 keeps float32 through ``interp``
+    # (earlier versions upcast), which changes results by float32 rounding.
+    source = source.astype(np.float64, copy=False)
 
     # One interpolation per calendar month of targets (see the docstring).
     blocks = month_aligned_time_chunks(

@@ -2021,6 +2021,9 @@ def interpolate_cyclic_time(
         dim=time_dim,
     )
     data_array_concat[time_dim] = time_concat
+    # Interpolate in float64: xarray >= 2026.12 keeps float32 through ``interp``
+    # (earlier versions upcast), which changes results by float32 rounding.
+    data_array_concat = data_array_concat.astype(np.float64, copy=False)
 
     # A single interpolation call emits the interpolated axis as one dask chunk, which
     # for a long target axis materialises one large (N, ...) block. When a chunk size

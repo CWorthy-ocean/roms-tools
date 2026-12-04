@@ -1504,12 +1504,39 @@ def test_physics_forcing_survives_yaml_roundtrip(
                     xr.testing.assert_allclose(reloaded.ds[name], bf.ds[name])
 
 
-def test_bgc_bc_density_follows_the_physics_time_axis(use_dask):
+def _write_stratified_unified_source(path: Path) -> Path:
+    """Write a small UNIFIED-format BGC climatology with a 30 m mixed layer.
+
+    The pooch UNIFIED file has only two depth levels (0 and 5 m), so its source is
+    fully mixed and ``density_mld`` falls back to the identity warp: density and
+    depth placement then agree to float32 rounding. This keeps the file's surface
+    values over the test region and puts them on a full depth axis, with a
+    thermocline in ``temp_WOA`` and a nitracline in ``NO3`` below 30 m.
+    """
+    fname = Path(download_test_data("coarsened_UNIFIED_bgc_dataset_v2_1.nc"))
+    with xr.open_dataset(fname) as src:
+        src = src.sel(longitude=slice(-18, 2), latitude=slice(50, 66)).load()
+    depth = np.array([0.0, 10, 20, 30, 50, 100, 200, 300, 500, 1000, 5000])
+    ds = src.isel(depth=0, drop=True)
+    for name in [v for v in src.data_vars if "depth" in src[v].dims]:
+        ds[name] = ds[name].expand_dims(depth=depth, axis=1)
+    below_mixed_layer = (ds["depth"] - 30.0).clip(min=0)
+    profile = 1 - np.exp(-below_mixed_layer / 300.0)
+    ds["temp_WOA"] = ds["temp_WOA"] - 8.0 * profile
+    ds["NO3"] = ds["NO3"] + 20.0 * profile
+    ds.to_netcdf(path)
+    return path
+
+
+def test_bgc_bc_density_follows_the_physics_time_axis(tmp_path, use_dask):
     """A density method places the climatology on *every* physics record: the output
     carries the physics time axis (no ``cycle_length``, monthly grouping), while the
     same source on ``depth`` stays a cycled 12-record climatology. With two physics
     days that have different stratification (1 Jan and 31 Dec 2012) the two records
     differ, which the old one-sampled-day climatology could never do.
+
+    The BGC source is a stratified synthetic climatology, so that ``density_mld``
+    actually moves the tracers (see ``_write_stratified_unified_source``).
     """
     grid = Grid(
         nx=3,
@@ -1525,7 +1552,7 @@ def test_bgc_bc_density_follows_the_physics_time_axis(use_dask):
         hc=250.0,
     )
     fname_phys = Path(download_test_data("GLORYS_NA_2012.nc"))
-    fname_bgc = Path(download_test_data("coarsened_UNIFIED_bgc_dataset_v2_1.nc"))
+    fname_bgc = _write_stratified_unified_source(tmp_path / "unified_stratified.nc")
     physics_bc = BoundaryForcingSource(
         grid=grid,
         start_time=datetime(2012, 1, 1),
@@ -1571,22 +1598,37 @@ def test_bgc_bc_density_follows_the_physics_time_axis(use_dask):
 
     direction = next(d for d, on in on_physics.boundaries.items() if on)
     no3 = on_physics.ds[f"NO3_{direction}"]
-    depth_no3 = on_depth.ds[f"NO3_{direction}"].swap_dims({"bry_time": "bry_time"})
-    depth_clim = depth_no3.assign_coords(
-        time=("bry_time", pd.to_timedelta(on_depth.ds["bry_time"].values, unit="D"))
-    ).swap_dims({"bry_time": "time"})
-    depth_cycled = cycle_to_times(
+    depth_clim = (
+        on_depth.ds[f"NO3_{direction}"]
+        .assign_coords(
+            time=(
+                "bry_time",
+                pd.to_timedelta(on_depth.ds["bry_time"].values, unit="D"),
+            )
+        )
+        .swap_dims({"bry_time": "time"})
+    )
+    cycled = cycle_to_times(
         depth_clim, "time", on_physics.ds["abs_time"], climatology=True
     )
+    depth_cycled = [cycled.isel(time=k).values for k in (0, 1)]
+    # float32 rounding moves NO3 by about 1e-7 relative. On this source the MLD warp
+    # moves it by about 30%, and a fully mixed source by no more than rounding.
     for k in (0, 1):
         a = no3.isel(bry_time=k).values
-        b = depth_cycled.isel(time=k).values
+        b = depth_cycled[k]
         valid = np.isfinite(a) & np.isfinite(b)
         assert valid.any()
-        assert np.abs(a[valid] - b[valid]).max() > 0, f"record {k} == depth cycled"
+        max_diff = np.abs(a[valid] - b[valid]).max()
+        assert max_diff > 1e-3 * np.abs(b[valid]).max(), f"record {k} ~ depth cycled"
+    # 1 Jan and 31 Dec are one day apart in the climatology cycle, so the depth
+    # records barely change between them (about 0.01 here). The density records follow
+    # two different physics mixed layers and change about 300 times as much.
     jan, dec = no3.isel(bry_time=0).values, no3.isel(bry_time=1).values
     valid = np.isfinite(jan) & np.isfinite(dec)
-    assert np.abs(jan[valid] - dec[valid]).max() > 0
+    density_change = np.abs(jan[valid] - dec[valid]).max()
+    depth_change = np.abs(depth_cycled[0][valid] - depth_cycled[1][valid]).max()
+    assert density_change > 10 * depth_change
     # The source T/S used for the density coordinate never reach the output.
     assert not any(
         str(v).startswith(("temp_", "salt_")) for v in on_physics.ds.data_vars

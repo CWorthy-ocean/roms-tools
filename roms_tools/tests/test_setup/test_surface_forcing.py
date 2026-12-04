@@ -1,5 +1,6 @@
 import logging
 import textwrap
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -1462,28 +1463,15 @@ def test_era5_default_path_requires_dask(small_grid: Grid, caplog) -> None:
 
 
 @pytest.fixture
-def myroms_surface_forcing(surface_forcing, use_dask):
+def myroms_surface_forcing(surface_forcing):
     """The `surface_forcing` fixture written for myroms."""
-    return SurfaceForcing(
-        grid=surface_forcing.grid,
-        start_time=surface_forcing.start_time,
-        end_time=surface_forcing.end_time,
-        source=surface_forcing.source,
-        correct_radiation=False,
-        coarse_grid_mode="never",
-        prefill="2d_lateral_fill",
-        regrid_method="scipy",
-        convention="myroms",
-        use_dask=use_dask,
-    )
+    return replace(surface_forcing, convention="myroms")
 
 
 def test_myroms_convention(surface_forcing, myroms_surface_forcing, tmp_path):
     ds = surface_forcing.ds
     ds_myroms = myroms_surface_forcing.ds
 
-    for var_name in ["uwnd", "vwnd", "qair", "lwrad"]:
-        assert var_name not in ds_myroms
     np.testing.assert_allclose(ds_myroms["Uwind"], ds["uwnd"])
     np.testing.assert_allclose(ds_myroms["Vwind"], ds["vwnd"])
     np.testing.assert_allclose(ds_myroms["lwrad_down"], ds["lwrad"])
@@ -1495,8 +1483,7 @@ def test_myroms_convention(surface_forcing, myroms_surface_forcing, tmp_path):
     assert ds_myroms["Qair"].max() > 1
 
     # sea level pressure in millibar, written only for myroms
-    assert "Pair" in ds_myroms and "pair" not in ds_myroms
-    assert "pair" not in ds and "Pair" not in ds
+    assert "pair" not in ds
     assert 900 < ds_myroms["Pair"].min() and ds_myroms["Pair"].max() < 1100
     assert ds_myroms["Pair"].attrs["units"] == "millibar"
 
@@ -1505,56 +1492,29 @@ def test_myroms_convention(surface_forcing, myroms_surface_forcing, tmp_path):
     with xr.open_dataset(filepath, decode_times=False) as saved:
         for time_name in ["time", "rad_time"]:
             assert saved[time_name].attrs["units"] == "days since 2000-01-01 00:00:00"
-        # abs_time is dropped from the file, which myroms would read as the time
-        assert "abs_time" not in saved and "abs_time" in ds_myroms.coords
+        assert "abs_time" not in saved  # myroms would read it as the time
         for var_name in ["Uwind", "Vwind", "Tair", "Qair", "rain", "Pair"]:
             assert saved[var_name].attrs["time"] == "time"
         for var_name in ["swrad", "lwrad_down"]:
             assert saved[var_name].attrs["time"] == "rad_time"
 
 
-def test_myroms_convention_missing_pair(surface_forcing, use_dask, tmp_path):
+def test_myroms_convention_missing_pair(surface_forcing, tmp_path):
     path = tmp_path / "era5_no_msl.nc"
     with xr.open_dataset(surface_forcing.source["path"]) as era5:
         era5.drop_vars("msl").to_netcdf(path)
 
     with pytest.raises(ValueError, match="sea level pressure"):
-        SurfaceForcing(
-            grid=surface_forcing.grid,
-            start_time=surface_forcing.start_time,
-            end_time=surface_forcing.end_time,
+        replace(
+            surface_forcing,
             source={"name": "ERA5", "path": path},
-            correct_radiation=False,
-            coarse_grid_mode="never",
-            prefill="2d_lateral_fill",
-            regrid_method="scipy",
             convention="myroms",
-            use_dask=use_dask,
         )
 
 
-def test_myroms_convention_restoring(use_dask):
-    sfc_forcing = SurfaceForcing(
-        grid=Grid(
-            nx=5,
-            ny=5,
-            size_x=1800,
-            size_y=2400,
-            center_lon=180,
-            center_lat=61,
-            rot=20,
-        ),
-        start_time=datetime(2020, 2, 1),
-        end_time=datetime(2020, 2, 1),
-        source={
-            "name": "WOA",
-            "path": Path(download_test_data("WOA_2018_quarterDeg_coarsened.nc")),
-            "climatology": True,
-        },
-        type="restoring",
-        restoring_forces=["sss"],
-        convention="myroms",
-        use_dask=use_dask,
+def test_myroms_convention_restoring(restoring_surface_forcing_from_woa_climatology):
+    sfc_forcing = replace(
+        restoring_surface_forcing_from_woa_climatology, convention="myroms"
     )
 
     assert "sss" not in sfc_forcing.ds

@@ -156,31 +156,9 @@ def compute_depth(zeta, h, hc, cs, sigma, vtransform=2):
 
 
 def get_vertical_coordinate(grid_ds, depth_type="layer"):
-    """Get the vertical coordinate parameters of a grid at layers or interfaces.
+    """Get Cs, sigma, hc and Vtransform of a grid at layers or interfaces.
 
-    Parameters
-    ----------
-    grid_ds : xr.Dataset
-        ROMS grid dataset containing the stretching curves (`Cs`), sigma-layers (`sigma`)
-        and the critical depth (`hc`) attribute.
-    depth_type : str, optional
-        `"layer"` (default) or `"interface"`.
-
-    Returns
-    -------
-    Cs : xr.DataArray
-        The stretching curve values.
-    sigma : xr.DataArray
-        The sigma-coordinate values.
-    hc : float
-        The critical depth.
-    vtransform : int
-        The ROMS vertical transformation equation.
-
-    Raises
-    ------
-    ValueError
-        If the grid has no vertical coordinate or `depth_type` is invalid.
+    Raises a ValueError if the grid has no vertical coordinate.
     """
     if "hc" not in grid_ds.attrs or "Cs_r" not in grid_ds:
         raise ValueError(

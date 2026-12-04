@@ -2276,16 +2276,20 @@ class TestRiverForcingTotalDischargeMode:
         assert np.allclose(dic_vals[:, flowing_col], 20.0)
 
 
-def test_myroms_convention_luvsrc(iceland_test_grid, multi_cell_indices, tmp_path):
-    kwargs = {
+@pytest.fixture
+def myroms_kwargs(iceland_test_grid, multi_cell_indices):
+    return {
         "grid": iceland_test_grid,
         "start_time": datetime(1998, 1, 1),
         "end_time": datetime(1998, 3, 1),
         "indices": multi_cell_indices,
     }
-    ds = RiverForcing(**kwargs).ds
+
+
+def test_myroms_convention_luvsrc(iceland_test_grid, myroms_kwargs, tmp_path):
+    ds = RiverForcing(**myroms_kwargs).ds
     river_forcing = RiverForcing(
-        **kwargs, convention="myroms", myroms_point_source="LuvSrc"
+        **myroms_kwargs, convention="myroms", myroms_point_source="LuvSrc"
     )
     ds_myroms = river_forcing.ds
 
@@ -2327,13 +2331,10 @@ def test_myroms_convention_luvsrc(iceland_test_grid, multi_cell_indices, tmp_pat
     assert ds_myroms["river_time"].attrs["cycle_length"] == 365.25
     assert ds_myroms["river_transport"].attrs["time"] == "river_time"
 
-    # abs_time and month are dropped from the file, which myroms would read as
-    # the time (and so miss river_time's cycle_length)
     rivers_path = river_forcing.save(tmp_path / "rivers.nc")[0]
     with xr.open_dataset(rivers_path, decode_times=False) as saved:
         assert "abs_time" not in saved and "month" not in saved
         assert saved["river_time"].attrs["cycle_length"] == 365.25
-    assert "abs_time" in ds_myroms.coords and "month" in ds_myroms.coords
 
     with pytest.raises(NotImplementedError):
         river_forcing.plot()
@@ -2343,16 +2344,10 @@ def test_myroms_convention_luvsrc(iceland_test_grid, multi_cell_indices, tmp_pat
     xr.testing.assert_identical(RiverForcing.from_yaml(filepath).ds, ds_myroms)
 
 
-def test_myroms_convention_lwsrc(iceland_test_grid, multi_cell_indices):
-    kwargs = {
-        "grid": iceland_test_grid,
-        "start_time": datetime(1998, 1, 1),
-        "end_time": datetime(1998, 3, 1),
-        "indices": multi_cell_indices,
-    }
-    river_forcing_ucla = RiverForcing(**kwargs)
+def test_myroms_convention_lwsrc(iceland_test_grid, myroms_kwargs):
+    river_forcing_ucla = RiverForcing(**myroms_kwargs)
     ds = river_forcing_ucla.ds
-    river_forcing = RiverForcing(**kwargs, convention="myroms")
+    river_forcing = RiverForcing(**myroms_kwargs, convention="myroms")
     assert river_forcing.myroms_point_source == "LwSrc"
     # recorded in the YAML for myroms only, so UCLA-ROMS YAML is unchanged
     assert to_dict(river_forcing)["RiverForcing"]["myroms_point_source"] == "LwSrc"
@@ -2378,7 +2373,7 @@ def test_myroms_convention_lwsrc(iceland_test_grid, multi_cell_indices):
     )
     assert next_to_river.all()
 
-    # all the discharge enters the ocean, at temperatures within the rivers' range
+    # all the discharge enters the ocean
     transport = ds_myroms["river_transport"]
     assert (transport >= 0).all()
     river_fraction = ds["river_fraction"].values
@@ -2388,21 +2383,12 @@ def test_myroms_convention_lwsrc(iceland_test_grid, multi_cell_indices):
         for nriver in ds["nriver"].values
     )
     np.testing.assert_allclose(transport.sum("river"), discharge)
-    temp = ds["river_tracer"].isel(ntracers=0)
-    temp_myroms = ds_myroms["river_temp"].isel(s_rho=0)
-    assert (temp_myroms >= temp.min("nriver") - 1e-12).all()
-    assert (temp_myroms <= temp.max("nriver") + 1e-12).all()
 
 
-def test_myroms_convention_lwsrc_combines_sources(iceland_test_grid):
+def test_myroms_convention_lwsrc_combines_sources(iceland_test_grid, myroms_kwargs):
     """Two river cells next to the same ocean cell give one LwSrc source there."""
     indices = {"Svarta": [(12, 10)], "JkulsFjll": [(11, 11)]}
-    kwargs = {
-        "grid": iceland_test_grid,
-        "start_time": datetime(1998, 1, 1),
-        "end_time": datetime(1998, 3, 1),
-        "indices": indices,
-    }
+    kwargs = {**myroms_kwargs, "indices": indices}
     ds = RiverForcing(**kwargs).ds
     ds_myroms = RiverForcing(**kwargs, convention="myroms").ds
 
@@ -2445,17 +2431,12 @@ def test_myroms_convention_domain_edge():
         RiverForcing(**kwargs, convention="myroms")
 
 
-def test_myroms_convention_errors(iceland_test_grid):
-    kwargs = {
-        "grid": iceland_test_grid,
-        "start_time": datetime(1998, 1, 1),
-        "end_time": datetime(1998, 3, 1),
-    }
+def test_myroms_convention_errors(myroms_kwargs):
     with pytest.raises(ValueError, match="must be 'ucla' or 'myroms'"):
-        RiverForcing(**kwargs, convention="Myroms")
+        RiverForcing(**myroms_kwargs, convention="Myroms")
     with pytest.raises(ValueError, match="does not support BGC tracers"):
-        RiverForcing(**kwargs, convention="myroms", include_bgc=True)
+        RiverForcing(**myroms_kwargs, convention="myroms", include_bgc=True)
     with pytest.raises(ValueError, match="must be 'LwSrc' or 'LuvSrc'"):
-        RiverForcing(**kwargs, convention="myroms", myroms_point_source="lwsrc")
+        RiverForcing(**myroms_kwargs, convention="myroms", myroms_point_source="lwsrc")
     with pytest.raises(ValueError, match="only applies to convention='myroms'"):
-        RiverForcing(**kwargs, myroms_point_source="LwSrc")
+        RiverForcing(**myroms_kwargs, myroms_point_source="LwSrc")

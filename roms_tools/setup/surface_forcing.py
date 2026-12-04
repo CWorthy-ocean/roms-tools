@@ -872,17 +872,13 @@ class SurfaceForcing:
                     raise ValueError(
                         "Cloud-based ERA5 access requires `use_dask=True`. Please enable Dask by setting `use_dask=True`."
                     )
-                if self.convention == "myroms":
-                    data = dataset_cls(**data_dict, read_pair=True)
-                    if "pair" not in data.ds:
-                        raise ValueError(
-                            "convention='myroms' needs sea level pressure "
-                            f"(`{dataset_cls.pair_var_name}`) in the ERA5 source to "
-                            "write `Pair`; add it to the source, or define ANA_PAIR in "
-                            "myroms and use convention='ucla' for the other fields."
-                        )
-                else:
-                    data = dataset_cls(**data_dict)
+                data = dataset_cls(**data_dict, read_pair=self.convention == "myroms")
+                if self.convention == "myroms" and "pair" not in data.ds:
+                    raise ValueError(
+                        "convention='myroms' needs sea level pressure "
+                        f"(`{dataset_cls.pair_var_name}`) in the ERA5 source to write "
+                        "`Pair`; add it, or define ANA_PAIR in myroms and use 'ucla'."
+                    )
             elif source["name"] == "CONUS404":
                 if not self._regrid.use_xesmf:
                     raise ValueError(
@@ -1316,16 +1312,13 @@ class SurfaceForcing:
         """Convert to the variable names, units and time attributes read by myroms."""
         if self.type == "physics":
             # qair holds relative humidity, computed before regridding
-            ds["qair"].attrs = {
-                "long_name": "relative humidity at 2m",
-                "units": "percentage",
-            }
+            ds["qair"] = ds["qair"].assign_attrs(
+                long_name="relative humidity at 2m", units="percentage"
+            )
             # cm/day to kg m-2 s-1
-            ds["rain"] = ds["rain"] * 10 / (24 * 3600)
-            ds["rain"].attrs = {
-                "long_name": "total precipitation",
-                "units": "kg m-2 s-1",
-            }
+            ds["rain"] = (ds["rain"] * 10 / (24 * 3600)).assign_attrs(
+                long_name="total precipitation", units="kg m-2 s-1"
+            )
             ds = ds.rename(
                 {
                     "uwnd": "Uwind",
@@ -1335,19 +1328,11 @@ class SurfaceForcing:
                     "pair": "Pair",
                 }
             )
+            ds = set_myroms_time(ds, "time", self.model_reference_date)
             if "rad_time" in ds:
-                rad_vars = ["swrad", "lwrad_down"]
                 ds = set_myroms_time(
-                    ds,
-                    "time",
-                    self.model_reference_date,
-                    [name for name in ds.data_vars if name not in rad_vars],
+                    ds, "rad_time", self.model_reference_date, ["swrad", "lwrad_down"]
                 )
-                ds = set_myroms_time(
-                    ds, "rad_time", self.model_reference_date, rad_vars
-                )
-            else:
-                ds = set_myroms_time(ds, "time", self.model_reference_date)
         else:
             ds = ds.rename({"sss": "SSS"})
             ds = set_myroms_time(ds, "sss_time", self.model_reference_date)

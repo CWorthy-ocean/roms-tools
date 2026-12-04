@@ -600,14 +600,11 @@ class RiverForcing:
         0 to disable.
     convention : {"ucla", "myroms"}, optional
         ROMS version the river forcing is written for. ``"myroms"`` writes the point
-        sources read by myroms (https://www.myroms.org, ``frc_rivers.cdl``): as in
-        UCLA-ROMS, a river cell's discharge flows equally through its faces with ocean
-        cells, written as set by ``myroms_point_source``. Only ocean cells inside the
-        domain (not on its outer rows and columns) count as coast for placing rivers,
-        since myroms sources cannot be on the outermost rows and columns.
-        ``river_Vshape`` is uniform over the vertical levels and can be replaced in
-        ``ds`` before saving. Needs the grid's number of vertical levels ``N``. BGC
-        tracers are not supported, and ``plot`` is not available. Defaults to
+        sources read by myroms (https://www.myroms.org), following ``frc_rivers.cdl``;
+        how they enter is set by ``myroms_point_source``. Rivers are only placed next to
+        interior ocean cells, since myroms sources cannot be on the outermost rows and
+        columns. ``river_Vshape`` is uniform and can be replaced in ``ds`` before
+        saving. Needs the grid's ``N``; BGC and ``plot`` are not supported. Defaults to
         ``"ucla"``.
     myroms_point_source : {"LwSrc", "LuvSrc"}, optional
         How the rivers enter myroms, for ``convention="myroms"`` only:
@@ -2044,12 +2041,9 @@ class RiverForcing:
     def _to_myroms(self, ds):
         """Convert to the point sources read by myroms (``frc_rivers.cdl``).
 
-        As in UCLA-ROMS, each river cell is a land cell whose share of the river's
-        volume flux flows equally through its faces with ocean cells. For ``LuvSrc``,
-        each face becomes a source located by the face's u- or v-point indices, which
-        number the faces between rho-points i-1 and i (or j-1 and j) as i (or j). For
-        ``LwSrc``, the flux through each face enters the ocean cell behind it, and the
-        sources in the same ocean cell are combined.
+        Each river's flux through the faces of its cells is written as point sources.
+        The u- or v-face indices number the faces between rho-points i-1 and i (or j-1
+        and j) as i (or j).
         """
         lwsrc = self.myroms_point_source == "LwSrc"
         river_index = ds["river_index"].values
@@ -2068,17 +2062,11 @@ class RiverForcing:
         for (d_eta, d_xi, dir_flag), wet_face in zip(neighbors, is_wet):
             n = wet_face.sum()
             cell.append(np.flatnonzero(wet_face))
-            if lwsrc:
-                # the ocean cell
-                xpos.append(xi[wet_face] + d_xi)
-                epos.append(eta[wet_face] + d_eta)
-                direction.append(np.full(n, 2))
-                sign.append(np.ones(n))
-            else:
-                xpos.append(xi[wet_face] + max(d_xi, 0))
-                epos.append(eta[wet_face] + max(d_eta, 0))
-                direction.append(np.full(n, dir_flag))
-                sign.append(np.full(n, d_eta + d_xi))
+            # LwSrc: the ocean cell behind the face; LuvSrc: the face itself
+            xpos.append(xi[wet_face] + (d_xi if lwsrc else max(d_xi, 0)))
+            epos.append(eta[wet_face] + (d_eta if lwsrc else max(d_eta, 0)))
+            direction.append(np.full(n, 2 if lwsrc else dir_flag))
+            sign.append(np.full(n, 1 if lwsrc else d_eta + d_xi))
         cell, xpos, epos, direction, sign = (
             np.concatenate(a) for a in [cell, xpos, epos, direction, sign]
         )
@@ -2174,12 +2162,7 @@ class RiverForcing:
             ds_myroms[f"river_{name}"].attrs = {"long_name": long_name}
         ds_myroms["river_temp"].attrs["units"] = "Celsius"
 
-        ds_myroms = set_myroms_time(
-            ds_myroms,
-            "river_time",
-            self.model_reference_date,
-            ["river_transport", "river_temp", "river_salt"],
-        )
+        ds_myroms = set_myroms_time(ds_myroms, "river_time", self.model_reference_date)
         ds_myroms.encoding = ds.encoding
 
         return ds_myroms

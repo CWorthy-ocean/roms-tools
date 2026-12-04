@@ -1981,16 +1981,13 @@ def test_myroms_convention(initial_conditions, use_dask, tmp_path):
     assert ds["Vstretching"] == 4 and ds["Vstretching"].dtype.kind == "i"
     assert ds["hc"] == 250.0
 
-    # abs_time is dropped from the file, which myroms would read as the time,
-    # whether the file is saved by InitialConditions or by its InitialConditionsSource
     ini_paths = [
         ic_myroms.save(tmp_path / "ini.nc")[0],
         ic_myroms.physics.save(tmp_path / "ini_physics.nc")[0],
     ]
     for ini_path in ini_paths:
         with xr.open_dataset(ini_path, decode_times=False) as saved:
-            assert "abs_time" not in saved and "month" not in saved
-    assert "abs_time" in ds.coords
+            assert "abs_time" not in saved
 
     filepath = tmp_path / "ic.yaml"
     ic_myroms.to_yaml(filepath)

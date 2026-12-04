@@ -2727,23 +2727,6 @@ def set_myroms_time(
     finds the time variable of each field from its ``time`` attribute. Climatologies
     (with ``cycle_length``) keep units without a reference date, as in myroms
     climatology files, since myroms cycles them from ``TIME_REF``.
-
-    Parameters
-    ----------
-    ds : xarray.Dataset
-        The dataset to update.
-    time_name : str
-        Name of the relative time variable, with units "days" or "seconds".
-    model_reference_date : datetime
-        The reference date of the relative time.
-    var_names : list of str, optional
-        Variables to point to ``time_name``. Defaults to all data variables along the
-        dimension of ``time_name``.
-
-    Returns
-    -------
-    xarray.Dataset
-        The updated dataset.
     """
     if "cycle_length" not in ds[time_name].attrs:
         ref = pd.Timestamp(model_reference_date)

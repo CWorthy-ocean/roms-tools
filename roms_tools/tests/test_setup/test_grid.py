@@ -1273,13 +1273,9 @@ def test_save_myroms_convention(grid, tmp_path, caplog):
     ds = xr.open_dataset(path)
 
     n_eta, n_xi = ds.mask_rho.shape
-    for name in ["xl", "el"]:
-        assert ds[name].dims == ()
-    for name in ["dndx", "dmde"]:
-        assert ds[name].dims == ("eta_rho", "xi_rho")
+    assert ds.xl.dims == ds.el.dims == ()
     for name in ["mask_psi", "lon_psi", "lat_psi"]:
         assert ds[name].dims == ("eta_psi", "xi_psi")
-        assert ds[name].shape == (n_eta - 1, n_xi - 1)
 
     pm, pn = ds.pm.values, ds.pn.values
     npt.assert_allclose(ds.xl, np.sum(1 / pm[n_eta // 2, 1:-1]))

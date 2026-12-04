@@ -858,17 +858,12 @@ class Grid:
                 ds = grid.ds.set_coords(var)
                 grid.ds = ds
 
-        if (
-            {"xl", "el"} <= set(ds.variables)
-            and any(var in ds for var in ["lat_psi", "mask_psi", "dmde", "dndx"])
-            and "roms_tools_version" not in ds.attrs
-        ):
+        if "xl" in ds and "roms_tools_version" not in ds.attrs:
             logging.warning(
                 "This grid file was not made by ROMS-Tools and uses the classic ROMS grid "
-                "layout. If it is for myroms, pass "
-                "vtransform and vstretching with the vertical coordinate parameters "
-                "(defaults are 2 and 4), and pass convention='myroms' to the forcing "
-                "classes, since ROMS-Tools writes input files for UCLA-ROMS by default."
+                "layout. If it is for myroms, pass vtransform and vstretching (defaults 2 "
+                "and 4) with the vertical coordinate parameters and convention='myroms' to "
+                "the forcing classes; ROMS-Tools writes UCLA-ROMS inputs by default."
             )
         grid.vtransform = vtransform or int(grid.ds.attrs.get("Vtransform", 2))
         grid.vstretching = vstretching or int(grid.ds.attrs.get("Vstretching", 4))
@@ -929,11 +924,6 @@ class Grid:
             grid.theta_b = grid.ds.attrs["theta_b"].item()
             grid.hc = grid.ds.attrs["hc"].item()
             grid.N = len(grid.ds.s_rho)
-        else:
-            grid.theta_s = None
-            grid.theta_b = None
-            grid.hc = None
-            grid.N = None
 
         # Manually set the remaining attributes by extracting parameters from dataset
         grid.nx = ds.sizes["xi_rho"] - 2
@@ -1934,16 +1924,6 @@ def add_classic_grid_variables(ds: xr.Dataset) -> xr.Dataset:
     ``dmde``, ``mask_psi``, ``lon_psi``, ``lat_psi``) are read by myroms;
     ROMS-Tools itself never reads them. They are always recomputed from ``pm``,
     ``pn``, ``mask_rho``, ``lon_rho`` and ``lat_rho``, overwriting existing ones.
-
-    Parameters
-    ----------
-    ds : xarray.Dataset
-        The grid dataset. It is not modified.
-
-    Returns
-    -------
-    xarray.Dataset
-        A new dataset with the additional variables.
     """
     pm, pn = ds["pm"].values, ds["pn"].values
     dx, dy = 1.0 / pm, 1.0 / pn
@@ -1967,58 +1947,41 @@ def add_classic_grid_variables(ds: xr.Dataset) -> xr.Dataset:
 
     psi_dims = ("eta_psi", "xi_psi")
     rho_dims = ("eta_rho", "xi_rho")
-    return ds.assign(
-        xl=xr.Variable(
-            (),
-            dx[dx.shape[0] // 2, 1:-1].sum(),
-            {"long_name": "domain length in the XI-direction", "units": "meter"},
-        ),
-        el=xr.Variable(
-            (),
-            dy[1:-1, dy.shape[1] // 2].sum(),
-            {"long_name": "domain length in the ETA-direction", "units": "meter"},
-        ),
-        dndx=xr.Variable(
-            rho_dims,
-            dndx,
-            {
-                "long_name": "xi-derivative of inverse metric factor pn",
-                "units": "meter",
-            },
-        ),
-        dmde=xr.Variable(
-            rho_dims,
-            dmde,
-            {
-                "long_name": "eta-derivative of inverse metric factor pm",
-                "units": "meter",
-            },
-        ),
-        mask_psi=xr.Variable(
+    ds = ds.assign(
+        xl=dx[dx.shape[0] // 2, 1:-1].sum(),
+        el=dy[1:-1, dy.shape[1] // 2].sum(),
+        dndx=(rho_dims, dndx),
+        dmde=(rho_dims, dmde),
+        mask_psi=(
             psi_dims,
             (mask[:-1, :-1] * mask[1:, :-1] * mask[:-1, 1:] * mask[1:, 1:]).astype(
                 mask.dtype
             ),
-            {
-                "long_name": "mask on psi-points",
-                "flag_values": "0, 1",
-                "flag_meanings": "land water",
-            },
         ),
-        lon_psi=xr.Variable(
-            psi_dims,
-            lon_psi,
-            {
-                "long_name": "longitude of psi-points",
-                "units": ds["lon_rho"].attrs.get("units", ""),
-            },
-        ),
-        lat_psi=xr.Variable(
-            psi_dims,
-            at_psi(ds["lat_rho"].values),
-            {
-                "long_name": "latitude of psi-points",
-                "units": ds["lat_rho"].attrs.get("units", ""),
-            },
-        ),
+        lon_psi=(psi_dims, lon_psi),
+        lat_psi=(psi_dims, at_psi(ds["lat_rho"].values)),
     )
+    lon_units = ds["lon_rho"].attrs.get("units", "")
+    lat_units = ds["lat_rho"].attrs.get("units", "")
+    attrs = {
+        "xl": {"long_name": "domain length in the XI-direction", "units": "meter"},
+        "el": {"long_name": "domain length in the ETA-direction", "units": "meter"},
+        "dndx": {
+            "long_name": "xi-derivative of inverse metric factor pn",
+            "units": "meter",
+        },
+        "dmde": {
+            "long_name": "eta-derivative of inverse metric factor pm",
+            "units": "meter",
+        },
+        "mask_psi": {
+            "long_name": "mask on psi-points",
+            "flag_values": "0, 1",
+            "flag_meanings": "land water",
+        },
+        "lon_psi": {"long_name": "longitude of psi-points", "units": lon_units},
+        "lat_psi": {"long_name": "latitude of psi-points", "units": lat_units},
+    }
+    for name, var_attrs in attrs.items():
+        ds[name].attrs = var_attrs
+    return ds

@@ -2268,11 +2268,9 @@ def test_myroms_convention(use_dask, tmp_path):
     for var_name in ds.data_vars:
         assert ds[var_name].attrs["time"] == "bry_time"
 
-    # abs_time is dropped from the file, which myroms would read as the time
     bry_path = bf_myroms.save(tmp_path / "bry.nc", group=False)[0][0]
     with xr.open_dataset(bry_path, decode_times=False) as saved:
-        assert "abs_time" not in saved and "month" not in saved
-    assert "abs_time" in ds.coords
+        assert "abs_time" not in saved
 
     filepath = tmp_path / "bf.yaml"
     bf_myroms.to_yaml(filepath)

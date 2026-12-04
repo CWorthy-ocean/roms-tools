@@ -1504,8 +1504,8 @@ class GLORYSRestoringSurfaceDataset(GLORYSDataset):
 
     #: Lateral dask chunk when the caller gives none. Only the top level is kept,
     #: so chunks are one level deep: the parent's all-depth 50x50 chunks read all
-    #: 50 levels of a global day in ~3,500 tasks (a 2-month CCS build: 1021 s vs
-    #: 45 s with these, at similar peak memory). 512 still lets the subdomain
+    #: 50 levels of a global day in ~3,500 tasks to keep one, which made a
+    #: 2-month CCS build many times slower. 512 still lets the subdomain
     #: selection skip tiles outside the domain.
     _restoring_lateral_dask_chunk: ClassVar[int] = 512
 

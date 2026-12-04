@@ -1,0 +1,1 @@
+Fields interpolated in time from a climatology (initial conditions, the surface radiation correction, and BGC boundary forcing with a density interpolation method) are again computed in double precision, so with xarray 2026.12 or later they match what earlier xarray versions gave instead of differing in the last float32 digit.

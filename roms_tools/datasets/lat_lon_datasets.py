@@ -1447,9 +1447,14 @@ class GLORYSDefaultDataset(GLORYSDataset):
         return ds
 
 
-# Valid ``time_resolution`` values of `GLORYSRestoringSurfaceDataset`; the first is
-# the default.
-GLORYS_RESTORING_TIME_RESOLUTIONS: tuple[str, ...] = ("monthly", "daily")
+# ``time_resolution`` values of `GLORYSRestoringSurfaceDataset`; monthly is the
+# default.
+_GLORYS_RESTORING_MONTHLY = "monthly"
+_GLORYS_RESTORING_DAILY = "daily"
+GLORYS_RESTORING_TIME_RESOLUTIONS: tuple[str, ...] = (
+    _GLORYS_RESTORING_MONTHLY,
+    _GLORYS_RESTORING_DAILY,
+)
 
 
 def _month_midpoints(month_starts: pd.DatetimeIndex) -> pd.DatetimeIndex:
@@ -1500,7 +1505,7 @@ class GLORYSRestoringSurfaceDataset(GLORYSDataset):
     var_names: dict[str, str] = field(default_factory=lambda: {"sss": "so"})
     opt_var_names: dict[str, str] = field(default_factory=dict)
 
-    time_resolution: str = "monthly"
+    time_resolution: str = _GLORYS_RESTORING_MONTHLY
 
     #: Lateral dask chunk when the caller gives none. Only the top level is kept,
     #: so chunks are one level deep: the parent's all-depth 50x50 chunks read all
@@ -1531,7 +1536,7 @@ class GLORYSRestoringSurfaceDataset(GLORYSDataset):
 
     @property
     def _is_monthly(self) -> bool:
-        return self.time_resolution == GLORYS_RESTORING_TIME_RESOLUTIONS[0]
+        return self.time_resolution == _GLORYS_RESTORING_MONTHLY
 
     def select_relevant_times(self, ds: xr.Dataset) -> xr.Dataset:
         """Select the daily records of the months the restoring window needs.

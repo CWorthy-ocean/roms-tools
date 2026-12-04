@@ -383,6 +383,20 @@ def test_dataset_validates_options(tmp_path):
     assert GLORYS_RESTORING_TIME_RESOLUTIONS[0] == "monthly"
 
 
+def test_monthly_mode_does_not_depend_on_the_option_order(monkeypatch):
+    """Monthly mode is named by its value, not by its slot in the options tuple."""
+    from roms_tools.datasets import lat_lon_datasets
+
+    monkeypatch.setattr(
+        lat_lon_datasets, "GLORYS_RESTORING_TIME_RESOLUTIONS", ("daily", "monthly")
+    )
+    dataset = object.__new__(GLORYSRestoringSurfaceDataset)
+    dataset.time_resolution = "monthly"
+    assert dataset._is_monthly
+    dataset.time_resolution = "daily"
+    assert not dataset._is_monthly
+
+
 @pytest.mark.parametrize("resolution", [None, "daily"])
 def test_yaml_roundtrip_keeps_time_resolution(grid, tmp_path, use_dask, resolution):
     path = _write(

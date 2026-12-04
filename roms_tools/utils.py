@@ -408,6 +408,7 @@ def _load_data_dask(
     chunks: dict[str, int] | None = None,
     initial_slice_bounds: dict[str, tuple[int | float, int | float]] | None = None,
     initial_slice_bounds_use_isel: bool = False,
+    storage_options: dict[str, object] | None = None,
 ) -> xr.Dataset:
     """Load dataset from the specified file using Dask.
 
@@ -445,6 +446,9 @@ def _load_data_dask(
     initial_slice_bounds_use_isel : bool, optional
         Passed to :class:`DaskInitalSliceLoader`. Use ``True`` for inclusive integer
         index bounds on ROMS rho dimensions.
+    storage_options : dict, optional
+        fsspec storage options for a remote zarr store (e.g. anonymous S3 access with
+        a custom endpoint). Used only when ``read_zarr=True``.
 
     Returns
     -------
@@ -483,7 +487,10 @@ def _load_data_dask(
                 decode_timedelta=decode_timedelta,
                 chunks={},  # {} is fastest, and indicates that dask should only use on-disk zarr chunking
                 consolidated=None,
-                storage_options={"token": "anon"},
+                # Credential/endpoint options are supplied by the dataset class, since
+                # they are backend-specific: GCS wants {"token": "anon"}, while an S3
+                # store needs {"anon": True} plus an endpoint_url.
+                storage_options=storage_options,
             )
 
         kwargs = {**_get_ds_combine_base_params(), **(load_kwargs or {})}
@@ -770,6 +777,7 @@ def load_data(
     chunks: dict[str, int] | None = None,
     initial_slice_bounds: dict[str, tuple[int | float, int | float]] | None = None,
     initial_slice_bounds_use_isel: bool = False,
+    storage_options: dict[str, object] | None = None,
 ):
     """Load dataset from the specified file.
 
@@ -816,6 +824,12 @@ def load_data(
         When ``use_dask=True``, if True apply ``initial_slice_bounds`` with
         :meth:`xarray.Dataset.isel` so integer pairs are inclusive index ranges (ROMS).
         Lat/lon datasets should leave this False (default).
+    storage_options : dict, optional
+        Backend-specific options forwarded to :func:`xarray.open_zarr` for remote
+        stores; only used on the ``read_zarr`` path. These are not interchangeable
+        across backends, so the dataset class supplies them: GCS wants
+        ``{"token": "anon"}``, whereas an S3-compatible store wants
+        ``{"anon": True, "client_kwargs": {"endpoint_url": ...}}``.
 
     Returns
     -------
@@ -878,6 +892,7 @@ def load_data(
             chunks,
             initial_slice_bounds,
             initial_slice_bounds_use_isel,
+            storage_options,
         )
     else:
         ds_list = []
@@ -1037,6 +1052,34 @@ def interpolate_from_v_to_rho(
         drop_coords=["lat_v", "lon_v", "eta_v", "xi_rho"],
         pad_end=True,
     )
+
+
+def average_angle(
+    angle: xr.DataArray, average: Callable[[xr.DataArray], xr.DataArray]
+) -> xr.DataArray:
+    """Apply a linear averaging operator to an angle field without breaking at ±π.
+
+    On a grid whose xi axis points close to west, the angle field holds values on
+    both sides of ±π, and a plain average of 179° and -179° gives 0° instead of
+    180°. When the field spans more than π, this averages the unit vector
+    (cos, sin) and returns its direction. Otherwise it averages the angles
+    directly, giving exactly the values a plain average gives.
+
+    Parameters
+    ----------
+    angle : xr.DataArray
+        Angle field in radians.
+    average : Callable[[xr.DataArray], xr.DataArray]
+        A linear averaging operator, such as ``interpolate_from_rho_to_u``.
+
+    Returns
+    -------
+    xr.DataArray
+        The averaged angle field in radians.
+    """
+    if float(angle.max() - angle.min()) <= np.pi:
+        return average(angle)
+    return np.arctan2(average(np.sin(angle)), average(np.cos(angle)))
 
 
 def rotate_velocities(
@@ -1277,6 +1320,37 @@ def save_datasets(
     _patch_1d_encodings(dataset_list)
 
     output_filenames = [f"{filename}.nc" for filename in output_filenames]
+
+    def _file_state(path: str) -> tuple[int, int, int] | None:
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+    def _save_mfdataset() -> None:
+        """Write ``dataset_list``, removing the files this write touched if it fails.
+
+        ``save_mfdataset`` creates every file before the one compute that fills them,
+        so an error raised by that compute (e.g. a NaN at an ocean point, see
+        :func:`~roms_tools.setup.utils.fill_nans_over_land`) would otherwise leave
+        partly written files that look finished. Files the write never touched are
+        left alone.
+        """
+        before = {f: _file_state(f) for f in output_filenames}
+        try:
+            xr.save_mfdataset(
+                dataset_list,
+                output_filenames,
+                format=format,
+                engine=NETCDF_WRITE_ENGINE,
+            )
+        except BaseException:
+            for f in output_filenames:
+                if _file_state(f) != before[f]:
+                    Path(f).unlink(missing_ok=True)
+            raise
+
     if verbose:
         logging.info(
             "Writing the following NetCDF files:\n%s", "\n".join(output_filenames)
@@ -1320,12 +1394,7 @@ def save_datasets(
                 logging.info("Writing NetCDF file(s)...")
             _start = time.perf_counter()
             with serialize_dask_and_boost_threads(serialize_dask):
-                xr.save_mfdataset(
-                    dataset_list,
-                    output_filenames,
-                    format=format,
-                    engine=NETCDF_WRITE_ENGINE,
-                )
+                _save_mfdataset()
             if verbose:
                 logging.info(
                     "Finished writing NetCDF file(s) in %s",
@@ -1335,23 +1404,11 @@ def save_datasets(
             from dask.diagnostics import ProgressBar
 
             with ProgressBar():
-                xr.save_mfdataset(
-                    dataset_list,
-                    output_filenames,
-                    format=format,
-                    engine=NETCDF_WRITE_ENGINE,
-                )
+                _save_mfdataset()
         else:
-            xr.save_mfdataset(
-                dataset_list,
-                output_filenames,
-                format=format,
-                engine=NETCDF_WRITE_ENGINE,
-            )
+            _save_mfdataset()
     else:
-        xr.save_mfdataset(
-            dataset_list, output_filenames, format=format, engine=NETCDF_WRITE_ENGINE
-        )
+        _save_mfdataset()
 
     saved_filenames.extend(Path(f) for f in output_filenames)
 
@@ -1604,6 +1661,18 @@ def has_gcsfs() -> bool:
 
     """
     return find_spec("gcsfs") is not None
+
+
+def has_s3fs() -> bool:
+    """Determine if the s3fs package is installed.
+
+    Returns
+    -------
+    bool
+        `True` if package is found, `False` otherwise.
+
+    """
+    return find_spec("s3fs") is not None
 
 
 def has_copernicus() -> bool:

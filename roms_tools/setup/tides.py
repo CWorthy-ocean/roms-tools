@@ -19,6 +19,8 @@ from roms_tools.setup.utils import (
     apply_scipy_fallback_fill,
     apply_source_prefill,
     check_source_coverage,
+    drop_source_encoding_attrs,
+    fill_nans_over_land,
     from_yaml,
     get_target_coords,
     get_variable_metadata,
@@ -26,6 +28,7 @@ from roms_tools.setup.utils import (
     nan_check,
     substitute_nans_by_fillvalue,
     to_dict,
+    wet_mask,
     write_to_yaml,
 )
 from roms_tools.utils import (
@@ -287,10 +290,29 @@ class TidalForcing:
             self._validate(ds)
 
         # substitute NaNs over land by a fill value to avoid blow-up of ROMS
-        for var_name in ds.data_vars:
-            ds[var_name] = substitute_nans_by_fillvalue(ds[var_name])
+        ds = self._fill_nans_over_land(ds)
 
         self.ds = ds
+
+    def _fill_nans_over_land(self, ds):
+        """Fill NaN over land with 0, raising on NaN at a wet point.
+
+        The check is skipped (plain fill) under ``bypass_validation``.
+        """
+        for var_name in ds.data_vars:
+            if self.bypass_validation:
+                ds[var_name] = substitute_nans_by_fillvalue(ds[var_name])
+            else:
+                if self.convention == "rutgers":
+                    # Rutgers ROMS tidal fields are all at rho-points, next to scalars
+                    if "eta_rho" not in ds[var_name].dims:
+                        continue
+                    location = "rho"
+                else:
+                    location = self.variable_info[var_name]["location"]
+                mask = wet_mask(self.grid.ds, location)
+                ds[var_name] = fill_nans_over_land(ds[var_name], mask, var_name)
+        return ds
 
     def _resolve_prefill_options(self) -> None:
         """Build the validated :class:`RegridConfig` from the public options.
@@ -469,7 +491,9 @@ class TidalForcing:
         ds = xr.Dataset()
 
         for var_name in processed_fields.keys():
-            ds[var_name] = processed_fields[var_name].astype(np.float32)
+            ds[var_name] = drop_source_encoding_attrs(
+                processed_fields[var_name].astype(np.float32)
+            )
             ds[var_name].attrs["long_name"] = d_meta[var_name]["long_name"]
             ds[var_name].attrs["units"] = d_meta[var_name]["units"]
 
@@ -524,12 +548,7 @@ class TidalForcing:
 
         for var_name in ds.data_vars:
             if self.variable_info[var_name]["validate"]:
-                if self.variable_info[var_name]["location"] == "rho":
-                    mask = self.grid.ds.mask_rho
-                elif self.variable_info[var_name]["location"] == "u":
-                    mask = self.grid.ds.mask_u
-                elif self.variable_info[var_name]["location"] == "v":
-                    mask = self.grid.ds.mask_v
+                mask = wet_mask(self.grid.ds, self.variable_info[var_name]["location"])
 
                 da = ds[var_name].isel(ntides=0)
                 nan_check(da, mask)
@@ -620,6 +639,14 @@ class TidalForcing:
         -------
         Path
             A `Path` object representing the location of the saved file.
+
+        Raises
+        ------
+        ValueError
+            With ``use_dask=True``, if a variable has NaN at an ocean point. The data
+            are first computed here, so this is where that check runs; the files this
+            call started writing are removed, including a file that was already at an
+            output path (it is truncated when the write opens it).
         """
         # Ensure filepath is a Path object
         filepath = Path(filepath)

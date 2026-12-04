@@ -17,6 +17,7 @@ from conftest import calculate_data_hash
 from roms_tools import BGCMarbl, BoundaryForcing, BoundaryForcingSource, Grid
 from roms_tools.datasets.download import download_test_data
 from roms_tools.setup.utils import _xesmf_available
+from roms_tools.tests.glodap_test_utils import write_synthetic_glodap
 from roms_tools.tests.test_setup.utils import download_regional_and_bigger
 
 try:
@@ -95,6 +96,37 @@ def test_boundary_forcing_creation_with_duplicates(
     assert boundary_forcing.ds.identical(
         boundary_forcing_with_duplicates_in_source_data.ds
     )
+
+
+def test_boundary_forcing_drops_source_packed_valid_range(
+    tmp_path, small_grid, use_dask
+):
+    """A source's packed ``valid_min``/``valid_max`` must not reach written variables
+    (netCDF4-python would mask real values outside the packed range). The stored test
+    files are unpacked, so add the attrs to copies.
+    """
+    paths = []
+    for name in ("GLORYS_NA_20120101.nc", "GLORYS_NA_20121231.nc"):
+        src = xr.open_dataset(download_test_data(name)).load()
+        for var in src.data_vars:
+            src[var].attrs.update(valid_min=np.int16(1), valid_max=np.int16(28249))
+        paths.append(tmp_path / name)
+        src.to_netcdf(paths[-1])
+
+    bf = BoundaryForcingSource(
+        grid=small_grid,
+        start_time=datetime(2012, 1, 1),
+        end_time=datetime(2012, 12, 31),
+        source={"name": "GLORYS", "path": paths},
+        prefill=None,
+        regrid_method="scipy",
+        use_dask=use_dask,
+    )
+    for var in bf.ds.data_vars:
+        assert not {"valid_min", "valid_max"} & set(bf.ds[var].attrs), (
+            var,
+            bf.ds[var].attrs,
+        )
 
 
 @pytest.mark.parametrize(
@@ -554,6 +586,92 @@ def test_invalid_extrap_kwargs_raises(use_dask):
             extrap_method="inverse_dist",
             extrap_kwargs={"bogus": 1},
         )
+
+
+@pytest.mark.parametrize("value", [-1.0, float("nan"), "25"])
+def test_invalid_bottom_fill_blend_m_raises(use_dask, value):
+    """A negative, NaN or non-numeric blend length is rejected before any data loads,
+    by the source and by the wrapper alike.
+    """
+    kwargs = {**_coarse_glorys_kwargs(use_dask), "bottom_fill_blend_m": value}
+    with pytest.raises(ValueError, match="bottom_fill_blend_m"):
+        BoundaryForcingSource(**kwargs)
+    with pytest.raises(ValueError, match="bottom_fill_blend_m"):
+        BoundaryForcing(**kwargs)
+
+
+@pytest.mark.parametrize("blend_m", [0.0, 40.0, np.inf])
+def test_bottom_fill_blend_m_yaml_round_trip_and_attrs(use_dask, tmp_path, blend_m):
+    """``bottom_fill_blend_m`` (also 0 and inf) survives a to_yaml -> from_yaml
+    round-trip and is recorded, as a float, in the saved-dataset metadata.
+    """
+    bf = BoundaryForcingSource(
+        **_coarse_glorys_kwargs(use_dask), bottom_fill_blend_m=blend_m
+    )
+    fp = tmp_path / "bf.yaml"
+    bf.to_yaml(fp)
+    assert "bottom_fill_blend_m" in fp.read_text()
+    bf2 = BoundaryForcingSource.from_yaml(fp, use_dask=use_dask)
+
+    assert bf2.bottom_fill_blend_m == bf.bottom_fill_blend_m == blend_m
+    for obj in (bf, bf2):
+        assert isinstance(obj.ds.attrs["bottom_fill_blend_m"], float)
+        assert obj.ds.attrs["bottom_fill_blend_m"] == blend_m
+
+
+def test_bottom_fill_blend_m_is_stored_as_a_builtin_float(use_dask, tmp_path):
+    """A NumPy scalar is stored as a ``float`` by the wrapper and its sources: YAML
+    cannot represent a NumPy scalar, and ``to_yaml`` raised after the whole build.
+    """
+    bf = BoundaryForcing(
+        **_coarse_glorys_kwargs(use_dask), bottom_fill_blend_m=np.float64(40.0)
+    )
+    assert type(bf.bottom_fill_blend_m) is float
+    assert type(bf.physics.bottom_fill_blend_m) is float
+
+    fp = tmp_path / "bf_type.yaml"
+    bf.to_yaml(fp)
+    bf2 = BoundaryForcing.from_yaml(fp, use_dask=use_dask)
+    assert type(bf2.bottom_fill_blend_m) is float
+    assert bf2.bottom_fill_blend_m == 40.0
+
+
+def test_default_bottom_fill_blend_m_is_recorded(use_dask):
+    bf = BoundaryForcingSource(**_coarse_glorys_kwargs(use_dask))
+    assert bf.bottom_fill_blend_m == 25.0
+    assert bf.ds.attrs["bottom_fill_blend_m"] == 25.0
+
+
+@pytest.mark.parametrize("prefill", [None, "2d_lateral_fill"])
+def test_bottom_fill_blend_m_changes_tracers_but_not_velocities(
+    small_grid, use_dask, prefill
+):
+    """Below a source column's bottom, tracers take the nearest column's water at that
+    depth, which a blend length of ``inf`` (copy the bottom value down) does not;
+    velocities always copy the bottom value down. Both fill code paths (with and
+    without a source prefill) pass the blend length on.
+    """
+    fname1 = Path(download_test_data("GLORYS_NA_20120101.nc"))
+    fname2 = Path(download_test_data("GLORYS_NA_20121231.nc"))
+    bfs = {
+        blend_m: BoundaryForcingSource(
+            grid=small_grid,
+            start_time=datetime(2012, 1, 1),
+            end_time=datetime(2012, 12, 31),
+            source={"name": "GLORYS", "path": [fname1, fname2]},
+            prefill=prefill,
+            regrid_method="scipy",
+            bottom_fill_blend_m=blend_m,
+            use_dask=use_dask,
+        )
+        for blend_m in (0.0, np.inf)
+    }
+    tracers = [v for v in bfs[0.0].ds.data_vars if v.startswith(("temp_", "salt_"))]
+    others = [v for v in bfs[0.0].ds.data_vars if v not in tracers]
+    assert tracers and others
+    for name in others:
+        np.testing.assert_array_equal(bfs[0.0].ds[name], bfs[np.inf].ds[name])
+    assert any((bfs[0.0].ds[v] != bfs[np.inf].ds[v]).any() for v in tracers)
 
 
 def test_regrid_method_xesmf_requires_xesmf(use_dask, monkeypatch):
@@ -1601,6 +1719,214 @@ def test_static_bgc_source_without_the_flag_still_brackets():
     assert bf.ds.sizes["bry_time"] == 2
 
 
+@pytest.mark.parametrize("direction", ["south", "east", "north", "west"])
+@pytest.mark.parametrize("name", ["temp", "u", "v"])
+def test_fill_nans_over_land_uses_the_mask_of_the_variable_on_its_boundary(
+    use_dask, name, direction
+):
+    """Each boundary variable is checked against its own mask, cut at its own boundary.
+
+    Rho cells are made dry, which dries the u and v points that touch them. At a point
+    of a boundary that is dry for the variable, a NaN is plain land and
+    becomes 0; for u and v there is such a point where the rho mask says wet. At a wet
+    point a NaN raises, naming the variable.
+    """
+    grid = Grid(
+        nx=3,
+        ny=3,
+        size_x=400,
+        size_y=400,
+        center_lon=-8,
+        center_lat=58,
+        rot=0,
+        N=3,
+        theta_s=5.0,
+        theta_b=2.0,
+        hc=250.0,
+    )
+    boundaries = {"south": True, "east": True, "north": True, "west": True}
+    bf = BoundaryForcingSource(
+        grid=grid,
+        start_time=datetime(2012, 1, 1),
+        end_time=datetime(2012, 1, 2),
+        source={
+            "name": "GLORYS",
+            "path": [
+                Path(download_test_data("GLORYS_NA_20120101.nc")),
+                Path(download_test_data("GLORYS_NA_20121231.nc")),
+            ],
+        },
+        boundaries=boundaries,
+        regrid_method="scipy",
+        use_dask=use_dask,
+    )
+    rho = np.ones(grid.ds["mask_rho"].shape, dtype=int)
+    # Each edge gets a dry rho cell, plus a cell whose u (v) point on that edge is dry
+    # while the edge rho point is wet.
+    rho[2, 1] = rho[2, -2] = rho[3, -1] = rho[3, 0] = rho[0, 3] = rho[1, 1] = 0
+    rho[-1, 1] = 0
+    grid.ds["mask_rho"].values[...] = rho
+    grid.ds["mask_u"].values[...] = rho[:, :-1] * rho[:, 1:]
+    grid.ds["mask_v"].values[...] = rho[:-1] * rho[1:]
+
+    # The mask along the boundary, written out here rather than taken from the code.
+    edge = {
+        "south": (0, slice(None)),
+        "east": (slice(None), -1),
+        "north": (-1, slice(None)),
+        "west": (slice(None), 0),
+    }[direction]
+    mask = {
+        "temp": rho,
+        "u": grid.ds["mask_u"].values,
+        "v": grid.ds["mask_v"].values,
+    }[name][edge]
+    wet = int(np.argwhere(mask == 1)[0, 0])
+    dry = int(np.argwhere(mask == 0)[0, 0])
+    if name != "temp":
+        assert rho[edge][dry] == 1  # dry for u (v), though wet for rho
+
+    var_name = f"{name}_{direction}"
+    boundary_dim = bf.ds[var_name].dims[-1]
+
+    def with_nan_at(index):
+        ds = bf.ds.copy()
+        hole = xr.DataArray(np.arange(mask.size) == index, dims=boundary_dim)
+        ds[var_name] = ds[var_name].where(~hole)
+        return ds
+
+    with pytest.raises(ValueError, match=rf"{var_name} has \d+ NaN value"):
+        bf._fill_nans_over_land(with_nan_at(wet))[var_name].compute()
+
+    filled = bf._fill_nans_over_land(with_nan_at(dry)).compute()
+    assert not filled[var_name].isnull().any()
+    assert (filled[var_name].isel({boundary_dim: dry}) == 0).all()
+
+
+@pytest.mark.parametrize(
+    "prefill", [pytest.param(None, marks=requires_xesmf), "2d_lateral_fill"]
+)
+def test_glodap_variables_missing_a_wet_column_leave_no_hole_on_the_boundary(
+    tmp_path, use_dask, prefill
+):
+    """A GLODAP variable with no data in a column the others have regrids without a hole.
+
+    Silicate lacks the source column at 53N/0E and TCO2 the one at 53N/1E, near the
+    south boundary, though NO3 (which the shared mask was taken from) has both. With
+    that one mask the NaN stayed inside it: the regridded boundary held a NaN, which
+    the output writes as 0, and the lateral fill refused the source outright.
+    """
+
+    def field_fn(name, values):
+        gap = {"silicate": (18, 30), "TCO2": (18, 31)}.get(name)  # lat 53, lon 0 / 1
+        if gap is not None:
+            values[:, gap[0], gap[1]] = np.nan
+        return values
+
+    glodap_dir = write_synthetic_glodap(tmp_path / "glodap", field_fn=field_fn)
+    grid = Grid(
+        nx=20,
+        ny=20,
+        size_x=400,
+        size_y=400,
+        center_lon=0,
+        center_lat=55,
+        rot=0,
+        N=3,
+        theta_s=5.0,
+        theta_b=2.0,
+        hc=250.0,
+    )
+    bf = BoundaryForcingSource(
+        grid=grid,
+        start_time=datetime(2012, 1, 30),
+        end_time=datetime(2012, 2, 1),
+        boundaries={"south": True, "east": False, "north": False, "west": False},
+        source={"name": "GLODAP", "path": str(glodap_dir)},
+        type="bgc",
+        use_vars=["ALK", "DIC", "SiO3"],
+        prefill=prefill,
+        use_dask=use_dask,
+        bypass_validation=True,
+    )
+
+    # The source is uniform (about 2300 umol/kg ALK, 2100 DIC, 10 SiO3), so a NaN read
+    # as 0 would show as a minimum far below these bounds.
+    for name, lower in (("ALK", 1000.0), ("DIC", 1000.0), ("SiO3", 5.0)):
+        assert float(bf.ds[f"{name}_south"].min()) > lower, name
+
+
+def _boundary_with_a_salt_hole(tmp_path, use_dask, **kwargs):
+    """South boundary from a GLORYS source with salinity NaN in a block near it.
+
+    The GLORYS mask comes from sea-surface height, which has data there, so the source
+    calls the block ocean. The NaN starts at the surface, where no fill reaches it, and
+    the masked regrid carries it onto the boundary.
+    """
+    paths = []
+    for name in ("GLORYS_NA_20120101.nc", "GLORYS_NA_20121231.nc"):
+        source = xr.open_dataset(download_test_data(name)).load()
+        block = (abs(source["latitude"] - 56.2) < 0.6) & (
+            abs(source["longitude"] + 8) < 1.0
+        )
+        source["so"] = source["so"].where(~block)
+        source.to_netcdf(tmp_path / name)
+        source.close()
+        paths.append(tmp_path / name)
+    grid = Grid(
+        nx=20,
+        ny=20,
+        size_x=400,
+        size_y=400,
+        center_lon=-8,
+        center_lat=58,
+        rot=0,
+        N=3,
+        theta_s=5.0,
+        theta_b=2.0,
+        hc=250.0,
+    )
+    return BoundaryForcingSource(
+        grid=grid,
+        start_time=datetime(2012, 1, 1),
+        end_time=datetime(2012, 1, 2),
+        boundaries={"south": True, "east": False, "north": False, "west": False},
+        source={"name": "GLORYS", "path": paths},
+        use_dask=use_dask,
+        **kwargs,
+    )
+
+
+@requires_xesmf
+def test_nan_at_a_wet_boundary_point_raises_instead_of_becoming_zero(
+    tmp_path, use_dask
+):
+    """A boundary variable the source leaves NaN at ocean points is an error, not a 0.
+
+    The boundary forcing used to write such a NaN as 0 without a message. Without dask
+    the error is raised while the object is built; with dask, when the variable is
+    computed.
+    """
+    match = r"salt_south has \d+ NaN value.* at ocean points"
+    if use_dask:
+        bf = _boundary_with_a_salt_hole(tmp_path, use_dask)
+        with pytest.raises(ValueError, match=match):
+            bf.ds["salt_south"].compute()
+    else:
+        with pytest.raises(ValueError, match=match):
+            _boundary_with_a_salt_hole(tmp_path, use_dask)
+
+
+@requires_xesmf
+def test_bypass_validation_still_fills_a_wet_boundary_nan_with_zero(tmp_path, use_dask):
+    """``bypass_validation=True`` keeps the plain fill, so the hole is written as 0."""
+    bf = _boundary_with_a_salt_hole(tmp_path, use_dask, bypass_validation=True)
+
+    # Salinity is never 0 in the ocean, so a 0 on the boundary is the filled NaN.
+    assert float(bf.ds["salt_south"].min()) == 0.0
+    assert not bf.ds["salt_south"].isnull().any()
+
+
 def test_use_vars_on_physics_type_raises():
     """`use_vars` only makes sense down-selecting a BGC source; setting it on a
     `type="physics"` object is a configuration error, not a silent no-op.
@@ -1816,10 +2142,13 @@ class TestBoundaryForcingWrapper:
         on each bgc companion (previously two hand-maintained kwargs lists that
         could -- and did -- diverge).
         """
-        bf = self._make(small_grid, use_dask, prefill="nearest_neighbor")
+        bf = self._make(
+            small_grid, use_dask, prefill="nearest_neighbor", bottom_fill_blend_m=40.0
+        )
         for obj in (bf.physics, *bf.bgc):
             assert obj.regrid_method == "scipy"
             assert obj.prefill == "nearest_neighbor"
+            assert obj.bottom_fill_blend_m == 40.0
             assert obj.model_reference_date == bf.model_reference_date
             assert obj.bypass_validation is bf.bypass_validation
         # Per-companion identity is preserved by build_bgc_companions.

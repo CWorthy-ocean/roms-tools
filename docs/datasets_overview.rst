@@ -51,6 +51,10 @@ ROMS-Tools relies on several external datasets. Some are accessed automatically;
      - Surface Forcing
      - Optional (streaming supported)
      - `Climate Data Store <https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels>`_
+   * - CONUS404
+     - Surface Forcing (North America, high-resolution)
+     - Optional (streaming supported)
+     - `USGS/OSN <https://hytest-org.github.io/hytest/dataset_access/CONUS404_ACCESS.html>`_
    * - Dai & Trenberth
      - River Forcing (discharge)
      - No (auto-downloaded)
@@ -389,11 +393,42 @@ companion physics object (``physics_forcing``; the ``InitialConditions`` /
 
 Estimates are converted to mmol m⁻³ like the gridded sources and clamped at a per-variable
 floor (``roms_tools.setup.esper.ESPER_FLOORS``), with or without salinity conditioning:
-0 for the nutrients, alkalinity and DIC, 2.0 mmol m⁻³ for oxygen, because the nets go
-negative inside the oxygen minimum zones where the WOA23 climatology stays at 3-10 on the
-boundaries measured (12 km Indo-Pacific and California Current; it does reach zero in a few
-OMZ cores elsewhere). The output variables record what was applied in their
+0 for the nutrients, alkalinity and DIC, 5.0 mmol m⁻³ for oxygen. The nets go negative
+inside the oxygen minimum zones, and 5.0 is MARBL's default ``parm_o2_min``: below it
+MARBL's O2 consumption is off and denitrification fully on, so its biology cannot take
+oxygen lower, and lower values in the inputs change no rate, only the O2 inventory (the
+WOA23 climatology sits at 3-10 there on the boundaries measured, 12 km Indo-Pacific and
+California Current). The output variables record what was applied in their
 ``esper_salinity_conditioning`` and ``esper_floor`` attributes.
+
+``InitialConditions`` and ``BoundaryForcing`` groom the ESPER-derived tracers by default
+(``groom=True``; pass ``groom=False`` for the raw estimates). Grooming flags values
+outside plausible bounds, nutrients and oxygen at their floor next to ordinary water,
+alkalinity and DIC that spike against their neighbours, DIC inconsistent with alkalinity,
+and oxygen above 1.25 times saturation; it refills flagged cells from the surrounding
+water and clips oxygen to 1.25 times saturation. ``groom_settings`` overrides the
+thresholds and fill parameters (see :func:`roms_tools.setup.bgc_groom.resolve_groom_settings`).
+Both are recorded in the YAML, so regenerating from it reproduces the files. A YAML
+written by roms-tools 5.0-5.3 has no ``groom`` key and so loads with grooming on; add
+``groom: false`` to its ``InitialConditions``/``BoundaryForcing`` section for the earlier
+output (apart from the oxygen floor, which is now 5.0).
+:func:`~roms_tools.bgc_check` reports what is flagged, in these objects or any file.
+Grooming compares each cell with its neighbours, so errors shared by a whole region, such
+as wrong temperature and salinity along a stretch of boundary, are best fixed upstream in
+the physics.
+
+Where an oxygen profile reaches the 5.0 floor it meets it at a sharp corner, which the
+model's advection can overshoot, for example to oxygen below 5.0 at the edge of an
+oxygen minimum zone. To give the profile a smooth approach to the floor instead, add a
+soft-floor band to the ``groom_settings`` you pass to ``InitialConditions`` or
+``BoundaryForcing``:
+
+.. code-block:: python
+
+    groom_settings = {"checks": {"O2": {"soft_floor_band": 10.0}}}
+
+Values between 5.0 and 15.0 are then lowered, by at most about 1.5 mmol m⁻³ and never
+below 5.0; everything else is unchanged.
 
 :Required for: BGC Initial Conditions, BGC Boundary Forcing
 
@@ -537,6 +572,53 @@ Global 1/4° atmospheric reanalysis from ECMWF providing meteorological surface 
         - Total precipitation (m)
       * - ``sst``
         - Sea surface temperature (K) — used for land masking
+      * - ``sp`` *(recommended)*
+        - Surface pressure (Pa) — used to convert vapour pressure into specific humidity. ``msl`` (mean sea level pressure) is accepted instead; the two are equal at sea level, so either is accurate over the ocean. If a download carries neither, ROMS-Tools warns and falls back to a fixed 1010 hPa, which biases ``qair`` by ~1% over the open ocean (usually high; low under low pressure) and by more over land — and roughly three times that in the ``q_sat(SST) - qair`` deficit that drives evaporation. Include one of them.
+
+
+CONUS404
+~~~~~~~~
+
+4 km hourly WRF reanalysis over North America, providing higher-resolution meteorological surface forcing than ERA5 where it is available. Select it with ``source={"name": "CONUS404"}`` and ``correct_radiation=False``. By default it is streamed from the zarr store on the USGS Open Storage Network pod (``s3://hytest/conus404/conus404_hourly.zarr``), so no download is needed; this needs ``use_dask=True`` and the ``s3fs`` package, part of the streaming installation (see :doc:`installation`). A local copy of the zarr store can be given as ``path``. CONUS404 is regridded with xESMF, which comes with the conda-forge installation of ROMS-Tools.
+
+:Version: CONUS404 hourly, 1979-10-01 to 2024-10-01
+:Required for: Surface Forcing (optional alternative to ERA5)
+:Available at: `HyTEST / USGS <https://hytest-org.github.io/hytest/dataset_access/CONUS404_ACCESS.html>`_ (see also the `data release <https://doi.org/10.5066/P9PHPK4F>`_)
+
+.. warning::
+
+   CONUS404 is regional, and its coverage is smaller than its lat/lon bounding box (17.65–57.34° N, 138.73–57.07° W) suggests: a California Current domain is fully covered, while a Gulf of Alaska domain is almost entirely outside. ROMS grid points outside the footprint are written as ``NaN``, and ``SurfaceForcing`` logs a warning saying how many. ROMS cannot run on ``NaN`` forcing, so use a grid inside the footprint, or fill those points from a global product such as ERA5 with ``roms_tools.blend_surface_forcing`` (see :doc:`blend_surface_forcing`) before running ROMS. The exact footprint, and the precision of CONUS404's hourly radiation, are described in :class:`~roms_tools.datasets.curvilinear_datasets.CONUS404Dataset`.
+
+.. dropdown:: Required fields
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 30 70
+
+      * - Field
+        - Description
+      * - ``time``
+        - Time
+      * - ``lat``, ``lon``
+        - 2D latitude/longitude of the mass points (degrees north/east)
+      * - ``U10``, ``V10``
+        - 10 m wind components (m/s), relative to the **model grid**
+      * - ``COSALPHA``, ``SINALPHA``
+        - Local cosine/sine of the map rotation — used to rotate the winds to east/north
+      * - ``ACSWDNB``, ``ACSWUPB``
+        - Accumulated down/upwelling short-wave radiation at the surface (J/m²); differenced and subtracted to give net short-wave
+      * - ``ACLWDNB``
+        - Accumulated downwelling long-wave radiation at the surface (J/m²)
+      * - ``T2``
+        - 2 m temperature (K)
+      * - ``TD2``
+        - 2 m dewpoint temperature (K)
+      * - ``PSFC``
+        - Surface pressure (Pa) — used for specific humidity, the same way as for ERA5, so the two products agree where they meet
+      * - ``PREC_ACC_NC``
+        - Precipitation accumulated over the prior hour (mm)
+      * - ``LANDMASK``
+        - Land mask (1 land, 0 water) — retained for diagnostics only
 
 
 Dai & Trenberth

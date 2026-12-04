@@ -21,16 +21,20 @@ from roms_tools.datasets.lat_lon_datasets import (
 from roms_tools.plot import line_plot, section_plot
 from roms_tools.processing_methods import (
     BGC_INTERPOLATION_METHODS,
+    BOTTOM_FILL_BLEND_M,
     BgcInterpMethod,
     RegridConfig,
     _xesmf_available,
     resolve_bgc_interp_method,
+    validate_bottom_fill_blend_m,
 )
 from roms_tools.regrid import (
     VerticalRegrid,
     build_lateral_regridder,
     select_source_mask,
+    select_source_mask_name,
 )
+from roms_tools.setup.bgc_groom import resolve_groom_settings
 from roms_tools.setup.bgc_model import (
     BGCModel,
     bgc_model_from_name,
@@ -53,6 +57,8 @@ from roms_tools.setup.utils import (
     compute_barotropic_velocity,
     cycle_to_times,
     deserialize_forcing_data,
+    drop_source_encoding_attrs,
+    fill_nans_over_land,
     forwardable_fields,
     from_yaml,
     get_boundary_coords,
@@ -70,6 +76,7 @@ from roms_tools.setup.utils import (
     set_rutgers_time,
     substitute_nans_by_fillvalue,
     to_dict,
+    wet_mask,
     write_to_yaml,
 )
 from roms_tools.utils import (
@@ -207,6 +214,17 @@ class BoundaryForcingSource:
     extrap_kwargs : dict, optional
         Method-specific options for ``extrap_method``: ``num_src_pnts`` /
         ``dist_exponent`` for ``"inverse_dist"``. Defaults to ``None``.
+    bottom_fill_blend_m : float, optional
+        Where the model column is deeper than the source column, the cells below the
+        source bottom hold no source data. A tracer (temperature, salinity, BGC) there
+        takes the value of the nearest source column that has water at that depth,
+        blended in from the column's own bottom value over ``bottom_fill_blend_m``
+        metres below the bottom: ``0`` takes the nearest column's value immediately,
+        ``inf`` copies each column's bottom value down instead. The nearest column
+        can lie across a sill and hold lighter water than the column's own bottom
+        water; consider ``inf`` for semi-enclosed basins and overflow regions.
+        Velocities always copy their bottom value down. See the methods documentation
+        for choosing a value. Defaults to 25 m.
     apply_2d_horizontal_fill : bool, optional
         **Deprecated** -- use ``prefill`` instead. ``True`` maps to
         ``prefill="2d_lateral_fill"`` and ``False`` to ``prefill=None``; setting
@@ -312,6 +330,13 @@ class BoundaryForcingSource:
     """Method-specific options for ``extrap_method`` (e.g. ``num_src_pnts``/``dist_exponent``)."""
     convention: Literal["ucla", "rutgers"] = "ucla"
     """ROMS version the boundary forcing is written for."""
+    bottom_fill_blend_m: float = BOTTOM_FILL_BLEND_M
+    """Blend length (m) below the source bottom, over which a tracer in a cell deeper than
+    the source column goes from the column's own bottom value to the value of the nearest
+    source column with water at that depth. ``0`` takes the nearest column's value
+    immediately, ``inf`` copies the bottom value down instead. Velocities are
+    unaffected (they always copy the bottom value down). See the methods documentation
+    for choosing a value."""
     apply_2d_horizontal_fill: bool | None = None
     """Deprecated alias for ``prefill`` (sentinel ``None`` = unset). ``True`` ->
     ``prefill="2d_lateral_fill"``, ``False`` -> ``prefill=None``; emits a DeprecationWarning."""
@@ -409,7 +434,7 @@ class BoundaryForcingSource:
             )
             # Enforce double precision to ensure reproducibility
             data.convert_to_float64()
-            data.extrapolate_deepest_to_bottom()
+            data.extrapolate_deepest_to_bottom(blend_m=self.bottom_fill_blend_m)
             data.apply_prefill(
                 prefill,
                 prefill_kwargs=self.prefill_kwargs,
@@ -472,7 +497,9 @@ class BoundaryForcingSource:
                 # Default (no source prefill) path. Prep happens per boundary.
                 # Enforce double precision to ensure reproducibility
                 bdry_data.convert_to_float64()
-                bdry_data.extrapolate_deepest_to_bottom()
+                bdry_data.extrapolate_deepest_to_bottom(
+                    blend_m=self.bottom_fill_blend_m
+                )
                 if not use_xesmf:
                     # xESMF unavailable: nearest-neighbor pre-fill the source so the
                     # subsequent scipy interpolation cannot propagate NaNs.
@@ -482,7 +509,8 @@ class BoundaryForcingSource:
 
             # Precomputed static source masks for the xESMF masked-bilinear
             # path, matched to the field type: ``mask`` (scalar-field validity)
-            # for tracers and ``zeta``, ``mask_vel`` (velocity validity) for u/v.
+            # for ``zeta``, ``mask_vel`` (velocity validity) for u/v. Tracers
+            # pick their mask per variable in the tracer loop below.
             # Reusing these stored 2D fields avoids recomputing a mask from the
             # full (lazy) source series. ``None`` means the source is already
             # NaN-free (e.g. the pre-filled UNIFIED BGC dataset, which carries
@@ -541,12 +569,27 @@ class BoundaryForcingSource:
             if filtered_vars:
                 lon = target_coords["lon"].isel(**self.bdry_coords["rho"][direction])
                 lat = target_coords["lat"].isel(**self.bdry_coords["rho"][direction])
-                lateral_regrid = build_lateral_regridder(
-                    {"lat": lat, "lon": lon}, bdry_data, regrid, scalar_mask
-                )
+                # One regridder per distinct tracer mask (a source with
+                # per-variable masks needs several; otherwise just one), keyed by
+                # the mask's content so masks with the same wet pattern share one.
+                tracer_regridders = {}
                 for var_name in filtered_vars:
-                    processed_fields[var_name] = lateral_regrid.apply(
-                        bdry_data.ds[var_names[var_name]["name"]]
+                    src_name = var_names[var_name]["name"]
+                    mask_name = select_source_mask_name(
+                        bdry_data.ds,
+                        is_vector=False,
+                        use_xesmf=use_xesmf,
+                        prefill=prefill,
+                        var_name=src_name,
+                    )
+                    mask = None if mask_name is None else bdry_data.ds[mask_name]
+                    key = None if mask is None else mask.values.tobytes()
+                    if key not in tracer_regridders:
+                        tracer_regridders[key] = build_lateral_regridder(
+                            {"lat": lat, "lon": lon}, bdry_data, regrid, mask
+                        )
+                    processed_fields[var_name] = tracer_regridders[key].apply(
+                        bdry_data.ds[src_name]
                     )
 
             # rotation of velocities and interpolation to u/v points
@@ -732,14 +775,38 @@ class BoundaryForcingSource:
         if not self.bypass_validation:
             self._validate(ds)
 
+        # substitute NaNs over land by a fill value to avoid blow-up of ROMS
+        ds = self._fill_nans_over_land(ds)
+
         if self.convention == "rutgers":
             ds = set_rutgers_time(ds, "bry_time", self.model_reference_date)
 
-        # substitute NaNs over land by a fill value to avoid blow-up of ROMS
-        for var_name in ds.data_vars:
-            ds[var_name] = substitute_nans_by_fillvalue(ds[var_name])
-
         self.ds = ds
+
+    def _fill_nans_over_land(self, ds):
+        """Fill NaN over land with 0, raising on NaN at a wet point.
+
+        The mask of each boundary variable is the grid's mask at the variable's
+        location, cut to the boundary the same way ``_validate`` does. The check is
+        skipped (plain fill) under ``bypass_validation``.
+        """
+        locations = {
+            f"{name}_{direction}": (info["location"], direction)
+            for name, info in self.variable_info.items()
+            for direction, is_enabled in self.boundaries.items()
+            if is_enabled
+        }
+        for var_name in ds.data_vars:
+            if self.bypass_validation or var_name not in locations:
+                # No grid-point location, so no mask to check against.
+                ds[var_name] = substitute_nans_by_fillvalue(ds[var_name])
+            else:
+                location, direction = locations[var_name]
+                mask = wet_mask(self.grid.ds, location).isel(
+                    **self.bdry_coords[location][direction]
+                )
+                ds[var_name] = fill_nans_over_land(ds[var_name], mask, var_name)
+        return ds
 
     def _resolve_prefill_options(self) -> None:
         """Build the validated :class:`RegridConfig` from the public options.
@@ -887,10 +954,7 @@ class BoundaryForcingSource:
         if not self.bypass_validation:
             self._validate(ds)
 
-        for var_name in ds.data_vars:
-            ds[var_name] = substitute_nans_by_fillvalue(ds[var_name])
-
-        return ds
+        return self._fill_nans_over_land(ds)
 
     def _reject_climatology_on_static_source(self) -> None:
         """Reject ``climatology=True`` on a BGC source that carries no time axis.
@@ -1011,10 +1075,7 @@ class BoundaryForcingSource:
         if not self.bypass_validation:
             self._validate(ds)
 
-        for var_name in ds.data_vars:
-            ds[var_name] = substitute_nans_by_fillvalue(ds[var_name])
-
-        return ds
+        return self._fill_nans_over_land(ds)
 
     def _apply_use_vars(self, fields: dict) -> dict:
         """Down-select ``fields`` (bare BGC var name -> DataArray) to ``self.use_vars``.
@@ -1084,6 +1145,9 @@ class BoundaryForcingSource:
                 f"`bgc_interpolation_method` must be one of "
                 f"{BGC_INTERPOLATION_METHODS}, got {self.bgc_interpolation_method!r}."
             )
+        self.bottom_fill_blend_m = validate_bottom_fill_blend_m(
+            self.bottom_fill_blend_m
+        )
 
         # -------------------------------------------------------
         # Source configuration checks
@@ -1280,8 +1344,8 @@ class BoundaryForcingSource:
         d_meta = get_variable_metadata()
 
         for var_name in processed_fields.keys():
-            ds[f"{var_name}_{direction}"] = processed_fields[var_name].astype(
-                np.float32
+            ds[f"{var_name}_{direction}"] = drop_source_encoding_attrs(
+                processed_fields[var_name].astype(np.float32)
             )
 
             ds[f"{var_name}_{direction}"].attrs["long_name"] = (
@@ -1431,6 +1495,7 @@ class BoundaryForcingSource:
         ds.attrs["prefill"] = str(self.prefill)
         ds.attrs["regrid_method"] = "xesmf" if self._regrid.use_xesmf else "scipy"
         ds.attrs["extrap_method"] = str(self._regrid.effective_extrap)
+        ds.attrs["bottom_fill_blend_m"] = float(self.bottom_fill_blend_m)
         ds.attrs["adjust_depth_for_sea_surface_height"] = str(
             self.adjust_depth_for_sea_surface_height
         )
@@ -1507,13 +1572,7 @@ class BoundaryForcingSource:
             if self.variable_info[var_name]["validate"]:
                 location = self.variable_info[var_name]["location"]
 
-                # Select the appropriate mask based on variable location
-                if location == "rho":
-                    mask = self.grid.ds.mask_rho
-                elif location == "u":
-                    mask = self.grid.ds.mask_u
-                elif location == "v":
-                    mask = self.grid.ds.mask_v
+                mask = wet_mask(self.grid.ds, location)
 
                 for direction, is_enabled in self.boundaries.items():
                     if is_enabled:
@@ -1580,15 +1639,9 @@ class BoundaryForcingSource:
         var_name_wo_direction, direction = var_name.split("_")
         location = self.variable_info[var_name_wo_direction]["location"]
 
-        # Find correct mask
-        if location == "rho":
-            mask = self.grid.ds.mask_rho
-        elif location == "u":
-            mask = self.grid.ds.mask_u
-        elif location == "v":
-            mask = self.grid.ds.mask_v
-
-        mask = mask.isel(**self.bdry_coords[location][direction])
+        mask = wet_mask(self.grid.ds, location).isel(
+            **self.bdry_coords[location][direction]
+        )
 
         # Load the data
         if self.use_dask:
@@ -1704,6 +1757,14 @@ class BoundaryForcingSource:
         -------
         List[Path]
             A list of Path objects for the filenames that were saved.
+
+        Raises
+        ------
+        ValueError
+            With ``use_dask=True``, if a variable has NaN at an ocean point. The data
+            are first computed here, so this is where that check runs; the files this
+            call started writing are removed, including a file that was already at an
+            output path (it is truncated when the write opens it).
         """
         # Ensure filepath is a Path object
         filepath = Path(filepath)
@@ -1848,9 +1909,9 @@ class BoundaryForcing:
     Parameters
     ----------
     grid, start_time, end_time, boundaries, prefill, prefill_kwargs, regrid_method,
-    extrap_method, extrap_kwargs, apply_2d_horizontal_fill, model_reference_date,
-    use_dask, chunks, initial_slice_bounds, bypass_validation, start_time_pad,
-    end_time_pad, convention
+    extrap_method, extrap_kwargs, bottom_fill_blend_m, apply_2d_horizontal_fill,
+    model_reference_date, use_dask, chunks, initial_slice_bounds, bypass_validation,
+    start_time_pad, end_time_pad, convention
         Forwarded to the internal physics :class:`BoundaryForcingSource` (and, for
         the fields that apply to a lat/lon bgc source too, to each bgc companion).
         See :class:`BoundaryForcingSource` for the full description of each.
@@ -1933,8 +1994,21 @@ class BoundaryForcing:
     """xESMF destination extrapolation used on the default no-prefill path."""
     extrap_kwargs: dict | None = None
     """Method-specific options for ``extrap_method``."""
+    bottom_fill_blend_m: float = BOTTOM_FILL_BLEND_M
+    """Blend length (m) below the source bottom; see :class:`BoundaryForcingSource`."""
     apply_2d_horizontal_fill: bool | None = None
     """Deprecated alias for ``prefill``; see :class:`BoundaryForcingSource`."""
+    groom: bool = True
+    """Groom the tracers supplied by ESPER BGC sources: implausible values (spikes, zeros
+    beside ordinary water, DIC inconsistent with ALK, supersaturated oxygen) are detected
+    and refilled from the surrounding water (:func:`roms_tools.bgc_groom`), before the
+    MARBL tracer set is completed. Recorded in the YAML, so regenerating reproduces the
+    file. Other BGC sources are never groomed."""
+    groom_settings: dict | None = None
+    """Optional overrides of the grooming thresholds and fill parameters; see
+    :func:`roms_tools.setup.bgc_groom.resolve_groom_settings`. ``None`` uses this
+    roms-tools version's built-ins, which the groomed variables record in their
+    ``bgc_groom`` attribute."""
     model_reference_date: datetime = datetime(2000, 1, 1)
     """Reference date for the model."""
     use_dask: bool = False
@@ -1979,6 +2053,15 @@ class BoundaryForcing:
         bgc_sources = self.bgc_sources or []
         if self.convention == "rutgers" and bgc_sources:
             raise ValueError("convention='rutgers' does not support BGC sources.")
+        if not isinstance(self.groom, bool):
+            raise TypeError(f"`groom` must be True or False, got {self.groom!r}.")
+        # Fail on bad or contradictory settings before any regrid.
+        resolve_groom_settings(self.groom_settings)
+        if self.groom_settings is not None and not self.groom:
+            raise ValueError(
+                "`groom_settings` only applies when `groom=True`; remove it or set "
+                "`groom=True`."
+            )
         if bgc_sources:
             if self.bgc_model is None:
                 raise ValueError(
@@ -1987,6 +2070,11 @@ class BoundaryForcing:
                 )
             validate_bgc_model(self.bgc_model)
             preflight_esper_sources(bgc_sources)
+        # Normalized here too (the sources do the same) so this wrapper's own
+        # `to_yaml` writes a builtin float.
+        self.bottom_fill_blend_m = validate_bottom_fill_blend_m(
+            self.bottom_fill_blend_m
+        )
         # Every constructor argument this wrapper shares by name with
         # BoundaryForcingSource is forwarded to the physics object and to each bgc
         # companion -- derived from the two dataclasses (see forwardable_fields)
@@ -2027,9 +2115,26 @@ class BoundaryForcing:
                 shared_kwargs,
                 type_="bgc",
             )
+            self._groom_bgc()
             self.bgc_model().process_bgc_fields(self.bgc)
         else:
             self.bgc = []
+
+    def _groom_bgc(self) -> None:
+        """Groom the ESPER companions' tracers in place when ``groom`` is set. Runs
+        before ``process_bgc_fields``, which copies DIC/ALK to ``*_ALT_CO2``.
+        """
+        if not self.groom:
+            return
+        from roms_tools.setup.esper import groom_esper_companions
+
+        groom_esper_companions(
+            self.bgc,
+            self.grid,
+            self.physics.ds,
+            self.groom_settings,
+            load=not self.use_dask,
+        )
 
     def save(
         self,

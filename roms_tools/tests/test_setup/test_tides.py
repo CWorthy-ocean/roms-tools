@@ -97,6 +97,9 @@ def tidal_forcing_myroms(use_dask):
         ntides=3,
         model_reference_date=datetime(2012, 1, 1, 12),
         convention="myroms",
+        # scipy regridding is deterministic, unlike ESMF weight generation
+        prefill="2d_lateral_fill",
+        regrid_method="scipy",
         use_dask=use_dask,
     )
 
@@ -603,6 +606,8 @@ def test_myroms_convention_matches_ucla(tidal_forcing_myroms, use_dask):
         source=tidal_forcing_myroms.source,
         ntides=3,
         model_reference_date=datetime(2012, 1, 1, 12),
+        prefill="2d_lateral_fill",
+        regrid_method="scipy",
         use_dask=use_dask,
     ).ds
     myroms = tidal_forcing_myroms.ds.rename({"tide_period": "ntides"})

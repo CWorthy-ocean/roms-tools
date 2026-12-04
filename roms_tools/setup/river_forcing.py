@@ -612,11 +612,11 @@ class RiverForcing:
     myroms_point_source : {"LwSrc", "LuvSrc"}, optional
         How the rivers enter myroms, for ``convention="myroms"`` only:
 
-        - ``"LwSrc"`` (the default): mass only, as a source in the ocean cell next to
+        - ``"LwSrc"`` (the default): no momentum, as a source in the ocean cell next to
           each face (``river_direction`` 2), with positive ``river_transport``.
           Sources in the same ocean cell are combined, with their transport summed
           and their temperature and salinity weighted by transport.
-        - ``"LuvSrc"``: mass and momentum, as a source on each u-face
+        - ``"LuvSrc"``: with momentum, as a source on each u-face
           (``river_direction`` 0) or v-face (1), with ``river_transport`` negative
           for flow in the negative xi or eta direction.
 
@@ -2331,7 +2331,8 @@ class RiverForcing:
         """
         if self.convention == "myroms":
             raise NotImplementedError(
-                "`plot` is not available for convention='myroms'."
+                "`plot` is not available for convention='myroms'; make the same "
+                "RiverForcing with convention='ucla' to plot the river locations."
             )
         valid_river_names = list(self.indices or [])
 

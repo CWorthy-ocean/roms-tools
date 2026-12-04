@@ -1311,6 +1311,8 @@ def save_datasets(
                     else:
                         da.encoding["dtype"] = "float64"
 
+    if convention not in ["ucla", "myroms"]:
+        raise ValueError("`convention` must be 'ucla' or 'myroms'.")
     if convention == "myroms":
         dataset_list = [
             ds.drop_vars(["abs_time", "month"], errors="ignore") for ds in dataset_list

@@ -3314,6 +3314,11 @@ def to_dict(forcing_object, exclude: list[str] | None = None) -> dict:
             continue
 
         value = getattr(forcing_object, name)
+        # only recorded for myroms, so UCLA-ROMS YAML is unchanged
+        if (name == "convention" and value == "ucla") or (
+            name == "myroms_point_source" and value is None
+        ):
+            continue
 
         if name in {"source", "bgc_source"}:
             forcing_data[name] = serialize_source_dict(value)

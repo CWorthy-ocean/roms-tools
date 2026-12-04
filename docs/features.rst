@@ -60,9 +60,9 @@ myroms
 * ``Grid.save(..., convention="myroms")`` writes the classic ROMS grid variables (``xl``, ``el``, ``dndx``, ``dmde``, ``mask_psi`` and the psi-point coordinates) that myroms requires.
 
 * ``InitialConditions`` and ``BoundaryForcing`` (physics only).
-* ``SurfaceForcing`` (``type="physics"`` from ERA5, and ``"sss"`` restoring): ``Uwind``, ``Vwind``, ``Qair`` as relative humidity, ``rain`` in kg m\ :sup:`-2` s\ :sup:`-1`, and ``lwrad_down``, which requires ``LONGWAVE_OUT``. Air pressure ``Pair`` is written from ERA5 sea level pressure (``msl``), in millibar.
+* ``SurfaceForcing`` (``type="physics"`` from ERA5, and ``"sss"`` restoring): ``Uwind``, ``Vwind``, ``Qair`` as relative humidity in percent, ``rain`` in kg m\ :sup:`-2` s\ :sup:`-1`, and ``lwrad_down``, which requires ``LONGWAVE_OUT``. Air pressure ``Pair`` is written from ERA5 sea level pressure (``msl``), in millibar.
 * ``TidalForcing``: tidal elevation and current ellipses, following ``frc_tides.cdl``.
-* ``RiverForcing``: point sources following ``frc_rivers.cdl``, with a uniform vertical profile. By default they are ``LwSrc`` sources, adding mass only in the ocean cells next to the river cells, one source per ocean cell; ``myroms_point_source="LuvSrc"`` writes sources on the faces between river and ocean cells instead, adding mass and momentum.
+* ``RiverForcing``: point sources following ``frc_rivers.cdl``, with a uniform vertical profile. By default they are ``LwSrc`` sources, adding no momentum, in the ocean cells next to the river cells, one source per ocean cell; ``myroms_point_source="LuvSrc"`` writes sources on the faces between river and ocean cells instead, adding momentum too.
 
 Time units include ``model_reference_date``, so ``TIME_REF`` in ``ocean.in`` does not need to match it. Climatologies are cycled from ``TIME_REF``, as in myroms climatology files, so for them ``TIME_REF`` must fall on the same day of the year as ``model_reference_date`` (e.g. both on January 1). BGC inputs, CDR forcing and nesting are for UCLA-ROMS (MARBL) only.
 

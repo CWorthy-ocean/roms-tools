@@ -1489,10 +1489,10 @@ def test_myroms_convention(surface_forcing, myroms_surface_forcing, tmp_path):
     np.testing.assert_allclose(ds_myroms["lwrad_down"], ds["lwrad"])
     np.testing.assert_allclose(ds_myroms["rain"], ds["rain"] * 10 / 86400, rtol=1e-6)
 
-    # relative humidity as a fraction, computed before regridding so that it stays
-    # within the source range (at most about 1) where regridding absolute humidity
-    # and air temperature separately would not
-    assert 0 <= ds_myroms["Qair"].min() and ds_myroms["Qair"].max() <= 1.001
+    # relative humidity in percent, as myroms reads it (scale 0.01 in varinfo.yaml),
+    # computed before regridding so that it stays within the source range
+    assert 0 <= ds_myroms["Qair"].min() and ds_myroms["Qair"].max() <= 100.1
+    assert ds_myroms["Qair"].max() > 1
 
     # sea level pressure in millibar, written only for myroms
     assert "Pair" in ds_myroms and "pair" not in ds_myroms

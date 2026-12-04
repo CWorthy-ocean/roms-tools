@@ -506,8 +506,15 @@ class Grid:
             ds.attrs["theta_s"] = np.float32(theta_s)
             ds.attrs["theta_b"] = np.float32(theta_b)
             ds.attrs["hc"] = np.float32(hc)
-            ds.attrs["Vtransform"] = vtransform
-            ds.attrs["Vstretching"] = vstretching
+            # only recorded if they differ from UCLA-ROMS's
+            for name, value, default in [
+                ("Vtransform", vtransform, 2),
+                ("Vstretching", vstretching, 4),
+            ]:
+                if value == default:
+                    ds.attrs.pop(name, None)
+                else:
+                    ds.attrs[name] = value
 
             self.ds = ds
             self.theta_s = theta_s
@@ -858,7 +865,7 @@ class Grid:
         ):
             logging.warning(
                 "This grid file was not made by ROMS-Tools and uses the classic ROMS grid "
-                "layout (as made by myroms tools). If it is for myroms, pass "
+                "layout. If it is for myroms, pass "
                 "vtransform and vstretching with the vertical coordinate parameters "
                 "(defaults are 2 and 4), and pass convention='myroms' to the forcing "
                 "classes, since ROMS-Tools writes input files for UCLA-ROMS by default."
@@ -911,7 +918,7 @@ class Grid:
 
         # Case: user did not provide vertical coordinate parameters
         else:
-            logging.info(
+            logging.warning(
                 "The grid file has no vertical coordinate parameters (theta_s, theta_b, hc). "
                 "Provide N, theta_s, theta_b and hc if the vertical coordinate is needed."
             )

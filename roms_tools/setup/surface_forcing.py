@@ -25,6 +25,7 @@ from roms_tools.datasets.lat_lon_datasets import (
     WOARestoringSurfaceDataset,
     resolve_era5_source,
 )
+from roms_tools.datasets.utils import relative_humidity_from_specific_humidity
 from roms_tools.plot import plot
 from roms_tools.processing_methods import (
     RegridConfig,
@@ -172,7 +173,7 @@ class SurfaceForcing:
     convention : {"ucla", "myroms"}, optional
         ROMS version the surface forcing is written for. ``"myroms"`` writes the names,
         units and time attributes read by myroms (https://www.myroms.org): ``Uwind``,
-        ``Vwind``, ``Qair`` (relative humidity as a fraction), ``rain`` (kg m-2 s-1),
+        ``Vwind``, ``Qair`` (relative humidity in percent), ``rain`` (kg m-2 s-1),
         ``lwrad_down`` (downward longwave radiation, which needs ``LONGWAVE_OUT``) and,
         for restoring, ``SSS``. Air pressure ``Pair`` is written from ERA5 sea level pressure in
         millibar, so the ERA5 source must contain it (``msl``, or
@@ -665,22 +666,14 @@ class SurfaceForcing:
         data.convert_to_float64()
 
         if self.convention == "myroms" and self.type == "physics":
-            # myroms reads relative humidity. Computing it on the source grid,
-            # by inverting the conversion to specific humidity done when reading the
-            # source data, keeps it within the source range when regridded. Sea level
-            # pressure (hPa) equals the surface pressure used there over the ocean.
-            qair, tair = (
-                data.ds[data.var_names["qair"]],
-                data.ds[data.var_names["Tair"]],
-            )
-            patm = data.ds[data.opt_var_names["pair"]]
-            cff = (
-                (1.0007 + 3.46e-6 * patm)
-                * 6.1121
-                * np.exp(17.502 * tair / (240.97 + tair))
-            )
-            data.ds[data.var_names["qair"]] = (
-                qair * patm / (0.62197 + 0.378 * qair) / cff
+            # myroms reads relative humidity in percent. Computing it on the source
+            # grid keeps it within the source range when regridded. Sea level pressure
+            # (hPa) equals the surface pressure used for qair over the ocean.
+            vn = data.var_names
+            data.ds[vn["qair"]] = 100 * relative_humidity_from_specific_humidity(
+                data.ds[vn["qair"]],
+                data.ds[vn["Tair"]],
+                data.ds[data.opt_var_names["pair"]],
             )
 
         self._set_variable_info(data)
@@ -1325,7 +1318,7 @@ class SurfaceForcing:
             # qair holds relative humidity, computed before regridding
             ds["qair"].attrs = {
                 "long_name": "relative humidity at 2m",
-                "units": "fraction",
+                "units": "percentage",
             }
             # cm/day to kg m-2 s-1
             ds["rain"] = ds["rain"] * 10 / (24 * 3600)

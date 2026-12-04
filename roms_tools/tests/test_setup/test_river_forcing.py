@@ -26,7 +26,7 @@ from roms_tools.setup.river_forcing import (
     _smooth_and_floor_air_temp,
     check_river_locations_are_along_coast,
 )
-from roms_tools.setup.utils import find_coastal_cells
+from roms_tools.setup.utils import find_coastal_cells, to_dict
 from roms_tools.tests.river_test_utils import (
     write_glofas_file,
     write_glofas_file_with_rivr2o,
@@ -2350,9 +2350,14 @@ def test_myroms_convention_lwsrc(iceland_test_grid, multi_cell_indices):
         "end_time": datetime(1998, 3, 1),
         "indices": multi_cell_indices,
     }
-    ds = RiverForcing(**kwargs).ds
+    river_forcing_ucla = RiverForcing(**kwargs)
+    ds = river_forcing_ucla.ds
     river_forcing = RiverForcing(**kwargs, convention="myroms")
     assert river_forcing.myroms_point_source == "LwSrc"
+    # recorded in the YAML for myroms only, so UCLA-ROMS YAML is unchanged
+    assert to_dict(river_forcing)["RiverForcing"]["myroms_point_source"] == "LwSrc"
+    ucla_params = to_dict(river_forcing_ucla)["RiverForcing"]
+    assert "convention" not in ucla_params and "myroms_point_source" not in ucla_params
     ds_myroms = river_forcing.ds
 
     # one source per interior ocean cell next to a river cell

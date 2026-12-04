@@ -2276,7 +2276,7 @@ class TestRiverForcingTotalDischargeMode:
         assert np.allclose(dic_vals[:, flowing_col], 20.0)
 
 
-def test_myroms_convention(iceland_test_grid, multi_cell_indices, tmp_path):
+def test_myroms_convention_luvsrc(iceland_test_grid, multi_cell_indices, tmp_path):
     kwargs = {
         "grid": iceland_test_grid,
         "start_time": datetime(1998, 1, 1),
@@ -2284,7 +2284,9 @@ def test_myroms_convention(iceland_test_grid, multi_cell_indices, tmp_path):
         "indices": multi_cell_indices,
     }
     ds = RiverForcing(**kwargs).ds
-    river_forcing = RiverForcing(**kwargs, convention="myroms")
+    river_forcing = RiverForcing(
+        **kwargs, convention="myroms", myroms_point_source="LuvSrc"
+    )
     ds_myroms = river_forcing.ds
 
     # each source is on the face between a river cell and an ocean cell, with positive
@@ -2341,6 +2343,84 @@ def test_myroms_convention(iceland_test_grid, multi_cell_indices, tmp_path):
     xr.testing.assert_identical(RiverForcing.from_yaml(filepath).ds, ds_myroms)
 
 
+def test_myroms_convention_lwsrc(iceland_test_grid, multi_cell_indices):
+    kwargs = {
+        "grid": iceland_test_grid,
+        "start_time": datetime(1998, 1, 1),
+        "end_time": datetime(1998, 3, 1),
+        "indices": multi_cell_indices,
+    }
+    ds = RiverForcing(**kwargs).ds
+    river_forcing = RiverForcing(**kwargs, convention="myroms")
+    assert river_forcing.myroms_point_source == "LwSrc"
+    ds_myroms = river_forcing.ds
+
+    # one source per interior ocean cell next to a river cell
+    mask = iceland_test_grid.ds.mask_rho.values
+    river_index = ds["river_index"].values
+    i = ds_myroms["river_Xposition"].values.astype(int)
+    j = ds_myroms["river_Eposition"].values.astype(int)
+    assert (ds_myroms["river_direction"] == 2).all()
+    assert len(set(zip(i, j))) == len(i)
+    assert (mask[j, i] == 1).all()
+    assert (i > 0).all() and (i < mask.shape[1] - 1).all()
+    assert (j > 0).all() and (j < mask.shape[0] - 1).all()
+    next_to_river = (
+        (river_index[j, i - 1] > 0)
+        | (river_index[j, i + 1] > 0)
+        | (river_index[j - 1, i] > 0)
+        | (river_index[j + 1, i] > 0)
+    )
+    assert next_to_river.all()
+
+    # all the discharge enters the ocean, at temperatures within the rivers' range
+    transport = ds_myroms["river_transport"]
+    assert (transport >= 0).all()
+    river_fraction = ds["river_fraction"].values
+    discharge = sum(
+        ds["river_volume"].sel(nriver=nriver)
+        * river_fraction[river_index == nriver].sum()
+        for nriver in ds["nriver"].values
+    )
+    np.testing.assert_allclose(transport.sum("river"), discharge)
+    temp = ds["river_tracer"].isel(ntracers=0)
+    temp_myroms = ds_myroms["river_temp"].isel(s_rho=0)
+    assert (temp_myroms >= temp.min("nriver") - 1e-12).all()
+    assert (temp_myroms <= temp.max("nriver") + 1e-12).all()
+
+
+def test_myroms_convention_lwsrc_combines_sources(iceland_test_grid):
+    """Two river cells next to the same ocean cell give one LwSrc source there."""
+    indices = {"Svarta": [(12, 10)], "JkulsFjll": [(11, 11)]}
+    kwargs = {
+        "grid": iceland_test_grid,
+        "start_time": datetime(1998, 1, 1),
+        "end_time": datetime(1998, 3, 1),
+        "indices": indices,
+    }
+    ds = RiverForcing(**kwargs).ds
+    ds_myroms = RiverForcing(**kwargs, convention="myroms").ds
+
+    shared = (ds_myroms["river_Eposition"] == 12) & (ds_myroms["river_Xposition"] == 11)
+    assert int(shared.sum()) == 1
+    source = ds_myroms.isel(river=int(np.flatnonzero(shared.values)[0]))
+    assert set(str(source["river_name"].values).split(", ")) == set(indices)
+
+    # each river cell's discharge flows equally through its faces with ocean cells
+    mask = iceland_test_grid.ds.mask_rho.values
+    transports, temps = [], []
+    for name, [(j, i)] in indices.items():
+        faces = mask[j, i - 1] + mask[j, i + 1] + mask[j - 1, i] + mask[j + 1, i]
+        river = ds.isel(nriver=int(np.flatnonzero(ds["river_name"] == name)[0]))
+        transports.append(river["river_volume"].values / faces)
+        temps.append(river["river_tracer"].isel(ntracers=0).values)
+    np.testing.assert_allclose(source["river_transport"], sum(transports))
+    np.testing.assert_allclose(
+        source["river_temp"].isel(s_rho=0),
+        sum(q * t for q, t in zip(transports, temps)) / sum(transports),
+    )
+
+
 def test_myroms_convention_domain_edge():
     """Sources for myroms can't be on the outermost rows and columns, so rivers are
     only placed next to ocean cells inside the domain.
@@ -2370,3 +2450,7 @@ def test_myroms_convention_errors(iceland_test_grid):
         RiverForcing(**kwargs, convention="Myroms")
     with pytest.raises(ValueError, match="does not support BGC tracers"):
         RiverForcing(**kwargs, convention="myroms", include_bgc=True)
+    with pytest.raises(ValueError, match="must be 'LwSrc' or 'LuvSrc'"):
+        RiverForcing(**kwargs, convention="myroms", myroms_point_source="lwsrc")
+    with pytest.raises(ValueError, match="only applies to convention='myroms'"):
+        RiverForcing(**kwargs, myroms_point_source="LwSrc")

@@ -1535,10 +1535,15 @@ def test_rutgers_convention(initial_conditions, use_dask, tmp_path):
     assert ds["Vstretching"] == 4 and ds["Vstretching"].dtype.kind == "i"
     assert ds["hc"] == 250.0
 
-    # abs_time is dropped from the file, which Rutgers ROMS would read as the time
-    ini_path = ic_rutgers.save(tmp_path / "ini.nc")[0]
-    with xr.open_dataset(ini_path, decode_times=False) as saved:
-        assert "abs_time" not in saved and "month" not in saved
+    # abs_time is dropped from the file, which Rutgers ROMS would read as the time,
+    # whether the file is saved by InitialConditions or by its InitialConditionsSource
+    ini_paths = [
+        ic_rutgers.save(tmp_path / "ini.nc")[0],
+        ic_rutgers.physics.save(tmp_path / "ini_physics.nc")[0],
+    ]
+    for ini_path in ini_paths:
+        with xr.open_dataset(ini_path, decode_times=False) as saved:
+            assert "abs_time" not in saved and "month" not in saved
     assert "abs_time" in ds.coords
 
     filepath = tmp_path / "ic.yaml"

@@ -33,7 +33,6 @@ from roms_tools.setup.utils import (
     apply_source_prefill,
     check_source_coverage,
     compute_missing_surface_bgc_variables,
-    drop_roms_tools_time_coords,
     from_yaml,
     get_target_coords,
     get_variable_metadata,
@@ -1176,14 +1175,12 @@ class SurfaceForcing:
             dataset_list = [self.ds]
             output_filenames = [str(filepath)]
 
-        if self.convention == "rutgers":
-            dataset_list = [drop_roms_tools_time_coords(ds) for ds in dataset_list]
-
         saved_filenames = save_datasets(
             dataset_list,
             output_filenames,
             use_dask=self.use_dask,
             format=format,
+            convention=self.convention,
         )
 
         return saved_filenames

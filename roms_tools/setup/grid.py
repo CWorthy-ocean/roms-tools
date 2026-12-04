@@ -1875,14 +1875,11 @@ def add_classic_grid_variables(ds: xr.Dataset) -> xr.Dataset:
         )
 
     mask = ds["mask_rho"].values
-    straddle = ds.attrs.get("straddle") == "True"
-    lon = ds["lon_rho"]
-    if straddle:
-        # avoid jump from 360 to 0 in the average
-        lon = xr.where(lon > 180, lon - 360, lon)
-    lon_psi = at_psi(lon.values)
-    if straddle:
-        lon_psi = np.where(lon_psi < 0, lon_psi + 360, lon_psi)
+    lon = ds["lon_rho"].values
+    # avoid the jump at 0 or 180 degrees in the average
+    lon_psi = at_psi(np.unwrap(np.unwrap(lon, period=360), period=360, axis=0)) % 360
+    if (lon < 0).any():
+        lon_psi = np.where(lon_psi > 180, lon_psi - 360, lon_psi)
 
     psi_dims = ("eta_psi", "xi_psi")
     rho_dims = ("eta_rho", "xi_rho")

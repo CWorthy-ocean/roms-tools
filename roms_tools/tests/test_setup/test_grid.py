@@ -19,6 +19,7 @@ from roms_tools.constants import (
     UPPER_BOUND_THETA_S,
 )
 from roms_tools.datasets.download import download_test_data
+from roms_tools.setup.grid import add_classic_grid_variables
 from roms_tools.setup.mask import _close_narrow_channels
 from roms_tools.setup.topography import _compute_rfactor
 from roms_tools.vertical_coordinate import compute_depth_coordinates, sigma_stretch
@@ -1172,6 +1173,20 @@ def test_save_rutgers_convention_straddling_grid(tmp_path):
     assert (
         np.abs(np.diff(np.where(lon_psi > 180, lon_psi - 360, lon_psi), axis=1)).max()
         < 5
+    )
+
+
+def test_add_classic_grid_variables_antimeridian():
+    """lon_psi is averaged across the antimeridian of a rotated grid in -180..180."""
+    grid = Grid(
+        nx=15, ny=25, size_x=800, size_y=1200, center_lon=179.9, center_lat=10, rot=-70
+    )
+    lon = grid.ds.lon_rho
+    ds = grid.ds.assign(lon_rho=xr.where(lon > 180, lon - 360, lon))
+    lon_psi = add_classic_grid_variables(ds).lon_psi.values
+    assert ((-180 <= lon_psi) & (lon_psi <= 180)).all()
+    npt.assert_allclose(
+        lon_psi % 360, add_classic_grid_variables(grid.ds).lon_psi.values % 360
     )
 
 

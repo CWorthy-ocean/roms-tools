@@ -970,6 +970,7 @@ def get_variable_metadata():
         },
         "Tair": {"long_name": "air temperature at 2m", "units": "degrees Celsius"},
         "qair": {"long_name": "absolute humidity at 2m", "units": "kg/kg"},
+        "pair": {"long_name": "surface air pressure", "units": "millibar"},
         "rain": {"long_name": "total precipitation", "units": "cm/day"},
         "temp": {
             "long_name": "potential temperature",

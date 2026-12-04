@@ -2320,7 +2320,9 @@ class RiverForcing:
         dataset_list = [self.ds]
         output_filenames = [str(filepath)]
 
-        saved_filenames = save_datasets(dataset_list, output_filenames, format=format)
+        saved_filenames = save_datasets(
+            dataset_list, output_filenames, format=format, convention=self.convention
+        )
 
         return saved_filenames
 

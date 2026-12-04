@@ -1582,6 +1582,7 @@ class InitialConditionsSource:
             use_dask=self.use_dask,
             format=format,
             serialize_dask=serialize_dask,
+            convention=self.convention,
             # ESPER's chunks are few, large and uneven, and it prints per chunk --
             # the dask bar is misleading and collides with those prints. Cosmetic
             # only; scheduling is untouched. See save_datasets' `show_progress`.
@@ -1670,6 +1671,8 @@ class InitialConditionsSource:
             raise ValueError(
                 "`bgc` must contain at least one InitialConditionsSource object."
             )
+        if physics.convention == "rutgers":
+            raise ValueError("convention='rutgers' does not support BGC sources.")
         for i, b in enumerate(bgc_list):
             if b.physics_forcing is not physics:
                 raise ValueError(
@@ -2149,6 +2152,7 @@ class InitialConditions:
             [str(filepath)],
             use_dask=self.use_dask,
             format=format,
+            convention=self.convention,
             serialize_dask=serialize_dask,
             # self.ds is the merge of physics + every bgc companion, so one ESPER
             # contributor is enough to make the bar misbehave. See `show_progress`.

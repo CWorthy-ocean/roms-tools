@@ -93,10 +93,10 @@ class Grid:
     N : int, optional
         The number of vertical levels. The default for a new grid is 100.
     theta_s : float, optional
-        The surface control parameter. Must satisfy 0 < theta_s <= 10 for `vstretching`
+        The surface control parameter. Must satisfy 0 <= theta_s <= 10 for `vstretching`
         4 and 5. The default for a new grid is 5.0.
     theta_b : float, optional
-        The bottom control parameter. Must satisfy 0 < theta_b <= 10 for `vstretching`
+        The bottom control parameter. Must satisfy 0 <= theta_b <= 10 for `vstretching`
         4 and 5. The default for a new grid is 2.0.
     hc : float, optional
         The critical depth (in meters). The default for a new grid is 300.0.

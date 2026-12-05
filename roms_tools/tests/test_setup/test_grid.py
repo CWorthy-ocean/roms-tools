@@ -807,6 +807,26 @@ def test_invalid_theta_b_value():
         )
 
 
+def test_grid_preserves_explicit_zero_stretching_parameters():
+    """Explicit zeros are used, not replaced by the defaults."""
+    grid = Grid(
+        nx=2,
+        ny=2,
+        size_x=500,
+        size_y=1000,
+        center_lon=0,
+        center_lat=55,
+        N=3,
+        theta_s=0.0,
+        theta_b=0.0,
+    )
+    assert grid.theta_s == 0.0
+    assert grid.theta_b == 0.0
+    assert grid.ds.attrs["theta_s"] == 0.0
+    assert grid.ds.attrs["theta_b"] == 0.0
+    npt.assert_allclose(grid.ds["Cs_r"], -(grid.ds["sigma_r"] ** 2), rtol=1e-6)
+
+
 def test_update_vertical_coordinate():
     grid = Grid(
         nx=2, ny=2, size_x=500, size_y=1000, center_lon=0, center_lat=55, rot=10

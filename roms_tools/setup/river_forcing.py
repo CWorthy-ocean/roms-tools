@@ -13,7 +13,11 @@ from dask.diagnostics import ProgressBar
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from roms_tools import Grid
-from roms_tools.constants import MAX_DISTINCT_COLORS
+from roms_tools.constants import (
+    MAX_DISTINCT_COLORS,
+    Convention,
+    validate_convention,
+)
 from roms_tools.datasets.lat_lon_datasets import (
     ERA5Dataset,
     resolve_era5_source,
@@ -52,6 +56,7 @@ from roms_tools.setup.utils import (
     get_variable_metadata,
     interpolate_dynamic_bgc_by_calendar_year,
     serialize_paths,
+    set_myroms_time,
     substitute_nans_by_fillvalue,
     to_dict,
     validate_names,
@@ -597,6 +602,27 @@ class RiverForcing:
         zero discharge. Defaults to ``None``, which uses the source dataset's
         ``MIN_DISCHARGE_M3S`` (1.0 m3/s for GloFAS, disabled for Dai). Set to
         0 to disable.
+    convention : {"ucla", "myroms"}, optional
+        ROMS version the river forcing is written for. ``"myroms"`` writes the point
+        sources read by myroms (https://www.myroms.org), following ``frc_rivers.cdl``;
+        how they enter is set by ``myroms_point_source``. Rivers are only placed next to
+        interior ocean cells, since myroms sources cannot be on the outermost rows and
+        columns. ``river_Vshape`` is uniform and can be replaced in ``ds`` before
+        saving. Needs the grid's ``N``; BGC and ``plot`` are not supported. Defaults to
+        ``"ucla"``.
+    myroms_point_source : {"LwSrc", "LuvSrc"}, optional
+        How the rivers enter myroms, for ``convention="myroms"`` only:
+
+        - ``"LwSrc"`` (the default): no momentum, as a source in the ocean cell next to
+          each face (``river_direction`` 2), with positive ``river_transport``.
+          Sources in the same ocean cell are combined, with their transport summed
+          and their temperature and salinity weighted by transport.
+        - ``"LuvSrc"``: with momentum, as a source on each u-face
+          (``river_direction`` 0) or v-face (1), with ``river_transport`` negative
+          for flow in the negative xi or eta direction.
+
+        The same option must be set in myroms (``LwSrc`` or ``LuvSrc`` in
+        ``ocean.in``).
     """
 
     grid: Grid
@@ -667,6 +693,13 @@ class RiverForcing:
     discharge. ``None`` uses the source dataset's ``MIN_DISCHARGE_M3S``; 0
     disables it. See ``_resolve_min_discharge``."""
 
+    convention: Convention = "ucla"
+    """ROMS version the river forcing is written for."""
+
+    myroms_point_source: Literal["LwSrc", "LuvSrc"] | None = None
+    """How the rivers enter myroms; ``"LwSrc"`` when ``None`` and
+    ``convention="myroms"``."""
+
     _bgc_dataset: RiverBGCDataset | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -725,7 +758,11 @@ class RiverForcing:
                 if not k.startswith(OVERLAP_RIVER_PREFIX)
             }
             self.indices = source_indices
-            check_river_locations_are_along_coast(self.grid.ds.mask_rho, source_indices)
+            check_river_locations_are_along_coast(
+                self.grid.ds.mask_rho,
+                source_indices,
+                interior_only=self.convention == "myroms",
+            )
             data.extract_named_rivers(source_indices)
 
         ds = self._create_river_forcing(data)
@@ -763,6 +800,9 @@ class RiverForcing:
         for var_name in ds.data_vars:
             ds[var_name] = substitute_nans_by_fillvalue(ds[var_name], fill_value=0.0)
 
+        if self.convention == "myroms":
+            ds = self._to_myroms(ds)
+
         self.ds = ds
 
     def _input_checks(self):
@@ -770,6 +810,23 @@ class RiverForcing:
             raise ValueError(
                 f'Invalid convert_to_climatology "{self.convert_to_climatology}". '
                 f"Valid options: {', '.join(VALID_CONVERT_TO_CLIMATOLOGY)}."
+            )
+        validate_convention(self.convention)
+        if self.convention == "myroms":
+            if self.include_bgc:
+                raise ValueError("convention='myroms' does not support BGC tracers.")
+            if self.grid.N is None:
+                raise ValueError(
+                    "convention='myroms' needs the number of vertical levels; "
+                    "provide N (and the other vertical coordinate parameters) for the grid."
+                )
+            if self.myroms_point_source is None:
+                self.myroms_point_source = "LwSrc"
+            if self.myroms_point_source not in ["LwSrc", "LuvSrc"]:
+                raise ValueError("`myroms_point_source` must be 'LwSrc' or 'LuvSrc'.")
+        elif self.myroms_point_source is not None:
+            raise ValueError(
+                "`myroms_point_source` only applies to convention='myroms'."
             )
         self.bgc_model = validate_bgc_model(self.bgc_model)
         self.source = self._normalized_source()
@@ -1418,7 +1475,9 @@ class RiverForcing:
         # Identify coastal grid cells — land cells adjacent to ocean. Must use the
         # same definition as check_river_locations_are_along_coast so that a
         # YAML round-trip accepts every location chosen here.
-        coast = find_coastal_cells(self.grid.ds.mask_rho.values)
+        coast = find_coastal_cells(
+            self.grid.ds.mask_rho.values, interior_only=self.convention == "myroms"
+        )
 
         # Get eta, xi indices and lat/lon of coastal cells
         coast_eta, coast_xi = np.where(coast)
@@ -1982,6 +2041,136 @@ class RiverForcing:
 
         return ds
 
+    def _to_myroms(self, ds):
+        """Convert to the point sources read by myroms (``frc_rivers.cdl``).
+
+        Each river's flux through the faces of its cells is written as point sources.
+        The u- or v-face indices number the faces between rho-points i-1 and i (or j-1
+        and j) as i (or j).
+        """
+        lwsrc = self.myroms_point_source == "LwSrc"
+        river_index = ds["river_index"].values
+        river_fraction = ds["river_fraction"].values
+        eta, xi = np.nonzero(river_index)
+        # interior ocean cells (river placement uses only these for myroms),
+        # padded with land
+        wet = np.pad(self.grid.ds.mask_rho.values[1:-1, 1:-1], 2) == 1
+
+        # west, east, south and north neighbors: (d_eta, d_xi, direction)
+        neighbors = [(0, -1, 0), (0, 1, 0), (-1, 0, 1), (1, 0, 1)]
+        is_wet = [wet[eta + 1 + d_eta, xi + 1 + d_xi] for d_eta, d_xi, _ in neighbors]
+        faces = np.sum(is_wet, axis=0)
+
+        cell, xpos, epos, direction, sign = [], [], [], [], []
+        for (d_eta, d_xi, dir_flag), wet_face in zip(neighbors, is_wet):
+            n = wet_face.sum()
+            cell.append(np.flatnonzero(wet_face))
+            # LwSrc: the ocean cell behind the face; LuvSrc: the face itself
+            xpos.append(xi[wet_face] + (d_xi if lwsrc else max(d_xi, 0)))
+            epos.append(eta[wet_face] + (d_eta if lwsrc else max(d_eta, 0)))
+            direction.append(np.full(n, 2 if lwsrc else dir_flag))
+            sign.append(np.full(n, 1 if lwsrc else d_eta + d_xi))
+        cell, xpos, epos, direction, sign = (
+            np.concatenate(a) for a in [cell, xpos, epos, direction, sign]
+        )
+        order = np.lexsort((xpos, epos, river_index[eta[cell], xi[cell]]))
+        cell, xpos, epos, direction, sign = (
+            a[order] for a in [cell, xpos, epos, direction, sign]
+        )
+
+        ids = river_index[eta[cell], xi[cell]].astype(int)
+        weight = sign * river_fraction[eta[cell], xi[cell]] / faces[cell]
+        sources = ds.sel(nriver=ids).transpose("river_time", "ntracers", "nriver", ...)
+        names = sources["river_name"].values.astype(str)
+        transport = sources["river_volume"].values * weight
+        tracer_names = ds["tracer_name"].values
+        tracers = {
+            name: sources["river_tracer"].values[:, _tracer_index(tracer_names, name)]
+            for name in ["temp", "salt"]
+        }
+
+        if lwsrc:
+            # one source per ocean cell
+            _, first, group = np.unique(
+                epos * wet.shape[1] + xpos, return_index=True, return_inverse=True
+            )
+
+            def total(a):
+                out = np.zeros((a.shape[0], len(first)))
+                np.add.at(out, (slice(None), group), a)
+                return out
+
+            combined = total(transport)
+            for name, tracer in tracers.items():
+                weighted = total(transport * tracer) / np.where(
+                    combined > 0, combined, np.nan
+                )
+                # a cell without discharge takes the mean of its sources
+                mean = total(tracer) / np.bincount(group)
+                tracers[name] = np.where(combined > 0, weighted, mean)
+            transport = combined
+            names = np.array(
+                [", ".join(dict.fromkeys(names[group == g])) for g in range(len(first))]
+            )
+            xpos, epos, direction = xpos[first], epos[first], direction[first]
+
+        N = self.grid.N
+        dims = ("river_time", "s_rho", "river")
+
+        # keep the time coordinates and global attributes
+        ds_myroms = ds.drop_vars(list(ds.data_vars)).drop_dims(["nriver", "ntracers"])
+        ds_myroms["river"] = ("river", np.arange(1.0, len(xpos) + 1))
+        ds_myroms["river"].attrs["long_name"] = "river runoff identification number"
+        ds_myroms["river_name"] = ("river", names)
+        ds_myroms["river_name"].attrs["long_name"] = "River name"
+        ds_myroms["river_direction"] = ("river", direction.astype(float))
+        ds_myroms["river_direction"].attrs = {
+            "long_name": "river runoff grid-cell face flag",
+            "flag_values": "0, 1, 2",
+            "flag_meanings": "flow across U-face, flow across V-face, "
+            "flow across W-face",
+        }
+        ds_myroms["river_Xposition"] = ("river", xpos.astype(float))
+        ds_myroms["river_Xposition"].attrs = {
+            "long_name": "river XI-position at RHO-points",
+            "LuvSrc_meaning": "i-index grid cell of U- or V-face source/sink",
+            "LwSrc_meaning": "i-index grid cell of W-face source/sink",
+        }
+        ds_myroms["river_Eposition"] = ("river", epos.astype(float))
+        ds_myroms["river_Eposition"].attrs = {
+            "long_name": "river ETA-position at RHO-points",
+            "LuvSrc_meaning": "j-index grid cell of U- or V-face source/sink",
+            "LwSrc_meaning": "j-index grid cell of W-face source/sink",
+        }
+        ds_myroms["river_Vshape"] = (("s_rho", "river"), np.full((N, len(xpos)), 1 / N))
+        ds_myroms["river_Vshape"].attrs = {
+            "long_name": "river runoff mass transport vertical profile",
+            "requires": "must sum to 1 over the s_rho coordinate",
+        }
+        ds_myroms["river_transport"] = (("river_time", "river"), transport)
+        ds_myroms["river_transport"].attrs = {
+            "long_name": "river runoff vertically integrated mass transport",
+            "units": "meter3 second-1",
+            "positive": "LuvSrc: flow in positive u,v direction; "
+            "LwSrc: flow into the RHO-cell",
+        }
+        for name, long_name in [
+            ("temp", "river runoff potential temperature"),
+            ("salt", "river runoff salinity"),
+        ]:
+            n_time, n_river = tracers[name].shape
+            ds_myroms[f"river_{name}"] = (
+                dims,
+                np.broadcast_to(tracers[name][:, np.newaxis, :], (n_time, N, n_river)),
+            )
+            ds_myroms[f"river_{name}"].attrs = {"long_name": long_name}
+        ds_myroms["river_temp"].attrs["units"] = "Celsius"
+
+        ds_myroms = set_myroms_time(ds_myroms, "river_time", self.model_reference_date)
+        ds_myroms.encoding = ds.encoding
+
+        return ds_myroms
+
     def _validate(self, ds):
         """Validates the dataset by checking for NaN values in river forcing data.
 
@@ -2127,6 +2316,11 @@ class RiverForcing:
             Defaults to "all".
 
         """
+        if self.convention == "myroms":
+            raise NotImplementedError(
+                "`plot` is not available for convention='myroms'; make the same "
+                "RiverForcing with convention='ucla' to plot the river locations."
+            )
         valid_river_names = list(self.indices or [])
 
         river_names = _validate_river_names(river_names, valid_river_names)
@@ -2214,7 +2408,9 @@ class RiverForcing:
         dataset_list = [self.ds]
         output_filenames = [str(filepath)]
 
-        saved_filenames = save_datasets(dataset_list, output_filenames, format=format)
+        saved_filenames = save_datasets(
+            dataset_list, output_filenames, format=format, convention=self.convention
+        )
 
         return saved_filenames
 
@@ -2295,7 +2491,7 @@ class RiverForcing:
         return cls(grid=grid, **params)
 
 
-def check_river_locations_are_along_coast(mask, indices):
+def check_river_locations_are_along_coast(mask, indices, interior_only=False):
     """Check if the river locations are along the coast.
 
     This function checks if the river locations specified in the `indices` dictionary are located on coastal grid cells.
@@ -2310,6 +2506,10 @@ def check_river_locations_are_along_coast(mask, indices):
         A dictionary where the keys are river names, and the values are dictionaries containing the river's grid locations (`eta_rho` and `xi_rho`).
         Each entry should have keys `"eta_rho"` and `"xi_rho"`, which are lists of grid cell indices representing river mouth locations.
 
+    interior_only : bool, optional
+        Whether the adjacent ocean grid cell must be inside the domain, not on its
+        outer rows and columns (as for myroms). Defaults to False.
+
     Raises
     ------
     ValueError
@@ -2320,7 +2520,7 @@ def check_river_locations_are_along_coast(mask, indices):
     # produced NaN along the domain edges, so edge cells were never counted as
     # coast and RiverForcing.from_yaml rejected rivers that the auto-discovery
     # path had legitimately placed there.
-    coast = find_coastal_cells(np.asarray(mask))
+    coast = find_coastal_cells(np.asarray(mask), interior_only=interior_only)
 
     for key, river_data in indices.items():
         for idx_pair in river_data:

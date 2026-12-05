@@ -9,6 +9,7 @@ import numpy as np
 import xarray as xr
 
 from roms_tools import Grid
+from roms_tools.constants import Convention, validate_convention
 from roms_tools.datasets.curvilinear_datasets import (
     DEFAULT_CONUS404_PATH,
     CONUS404Dataset,
@@ -17,6 +18,7 @@ from roms_tools.datasets.curvilinear_datasets import (
 from roms_tools.datasets.lat_lon_datasets import (
     CESMBGCSurfaceForcingDataset,
     ERA5Correction,
+    GLORYSRestoringSurfaceDataset,
     LatLonDataset,
     MBLco2Dataset,
     SODARestoringSurfaceDataset,
@@ -25,6 +27,7 @@ from roms_tools.datasets.lat_lon_datasets import (
     WOARestoringSurfaceDataset,
     resolve_era5_source,
 )
+from roms_tools.datasets.utils import relative_humidity_from_specific_humidity
 from roms_tools.plot import plot
 from roms_tools.processing_methods import (
     RegridConfig,
@@ -51,6 +54,7 @@ from roms_tools.setup.utils import (
     group_dataset,
     min_dist_to_land,
     nan_check,
+    set_myroms_time,
     substitute_nans_by_fillvalue,
     to_dict,
     write_to_yaml,
@@ -103,8 +107,8 @@ class SurfaceForcing:
             - ``"physics"``: "ERA5" (global, ~28 km) or "CONUS404" (North America
               only, 4 km; see Notes).
             - ``"bgc"``: "CESM_REGRIDDED", "UNIFIED" or "MBL_co2".
-            - ``"restoring"``: "WOA" or "UNIFIED" for ``restoring_forces=["sss"]``,
-              and "SODA" for ``restoring_forces=["sDIC", "sALK"]``.
+            - ``"restoring"``: "WOA", "UNIFIED" or "GLORYS" for
+              ``restoring_forces=["sss"]``, and "SODA" for ``restoring_forces=["sDIC", "sALK"]``.
 
           - "path" (optional; Union[str, Path, List[Union[str, Path]]]): Path(s) to the raw data file(s). Accepted formats:
 
@@ -123,6 +127,16 @@ class SurfaceForcing:
             - "SODA": the OceanSODA-ETHZ v2025 file, read from NCEI.
 
           - "climatology" (bool): Indicates if the data is climatology data. Defaults to False.
+            Must be False for "GLORYS".
+          - "time_resolution" (str, optional): Only for ``"GLORYS"`` restoring, whose
+            ``path`` must point to daily GLORYS files. ``"monthly"`` (default) uses
+            calendar-month means of the daily records, stamped at the midpoint of
+            each month. A first or last month keeps its days as daily records
+            when the files do not cover it completely (e.g. files staged only for
+            the run window plus a day), or when its mid-month record would not
+            reach a padded ``start_time`` or ``end_time``; the records read must
+            be consecutive days, with no gaps or repeated dates.
+            ``"daily"`` uses the daily records as they are.
 
     type : str
         Specifies the type of forcing data. Options are:
@@ -168,6 +182,16 @@ class SurfaceForcing:
         the validation process that ensures no NaN values exist at wet points
         in the processed dataset is bypassed. Defaults to False. Has no effect for
         CONUS404, whose output keeps NaN outside its footprint (see Notes).
+    convention : {"ucla", "myroms"}, optional
+        ROMS version the surface forcing is written for. ``"myroms"`` writes the names,
+        units and time attributes read by myroms (https://www.myroms.org): ``Uwind``,
+        ``Vwind``, ``Qair`` (relative humidity in percent), ``rain`` (kg m-2 s-1),
+        ``lwrad_down`` (downward longwave radiation, which needs ``LONGWAVE_OUT``) and,
+        for restoring, ``SSS``. Air pressure ``Pair`` is written from ERA5 sea level pressure in
+        millibar, so the ERA5 source must contain it (``msl``, or
+        ``mean_sea_level_pressure`` in the ARCO archive). Only ``"physics"`` and
+        ``"sss"`` restoring are supported, without the coarse grid. Defaults to
+        ``"ucla"``.
 
 
     Notes
@@ -258,6 +282,9 @@ class SurfaceForcing:
     ``"inverse_dist"``. Ignored when a ``prefill`` is set or on the scipy path."""
     extrap_kwargs: dict | None = None
     """Method-specific keyword arguments for ``extrap_method``."""
+    convention: Convention = "ucla"
+    """ROMS version the surface forcing is written for."""
+
     ds: xr.Dataset = field(init=False, repr=False)
     """An xarray Dataset containing post-processed variables ready for input into
     ROMS."""
@@ -285,7 +312,7 @@ class SurfaceForcing:
 
         if self.coarse_grid_mode == "always":
             use_coarse_grid = True
-        elif self.coarse_grid_mode == "never":
+        elif self.coarse_grid_mode == "never" or self.convention == "myroms":
             use_coarse_grid = False
         elif self.coarse_grid_mode == "auto":
             use_coarse_grid = self._determine_coarse_grid_usage(data)
@@ -309,7 +336,7 @@ class SurfaceForcing:
 
         grid_desc = "grid coarsened by factor 2" if use_coarse_grid else "fine grid"
 
-        if self.type in ["physics", "bgc"]:
+        if self.convention == "ucla" and self.type in ["physics", "bgc"]:
             if self.type == "physics":
                 nml_key, nml_group = "interp_bulk_frc", "SURF_FRC_SETTINGS"
             else:
@@ -329,7 +356,7 @@ class SurfaceForcing:
                     "Remember to define the following flags in your `cppdefs.opt` file: %s`.",
                     cppdefs_flags,
                 )
-        elif self.type == "restoring":
+        elif self.convention == "ucla" and self.type == "restoring":
             logging.info(
                 "Data will be interpolated onto the %s. "
                 "Restoring data being created for %s. "
@@ -394,6 +421,9 @@ class SurfaceForcing:
                 self._validate(ds)
             # substitute NaNs over land by a fill value to avoid blow-up of ROMS
             ds = self._fill_nans_over_land(ds)
+
+        if self.convention == "myroms":
+            ds = self._to_myroms(ds)
 
         self.ds = ds
 
@@ -545,11 +575,46 @@ class SurfaceForcing:
                     "When 'name' is 'MBL_co2', time-varying xco2 data is expected. 'climatology' must be 'False'"
                 )
 
+        if "time_resolution" in self.source and self.source["name"] != "GLORYS":
+            raise ValueError(
+                '`source["time_resolution"]` is only valid for the "GLORYS" source, '
+                f'but the source is "{self.source["name"]}".'
+            )
+        # `climatology` and the `time_resolution` value are validated by
+        # `GLORYSRestoringSurfaceDataset` itself, before any data is read.
+        if (
+            self.type == "restoring"
+            and self.source["name"] == "GLORYS"
+            and self.restoring_forces != ["sss"]
+        ):
+            raise ValueError(
+                "When 'name' is \"GLORYS\", `restoring_forces` must be "
+                f'["sss"], but got {self.restoring_forces}.'
+            )
+
         # Check that climatology is false for restoring of 'sDIC' and 'sALK'
         if self.type == "restoring" and self.source["name"] == "SODA":
             if self.source["climatology"]:
                 raise ValueError(
                     "When 'name' is 'SODA', monthly `dic` and `talk` data is expected. 'climatology' must be 'False'"
+                )
+
+        validate_convention(self.convention)
+        if self.convention == "myroms":
+            if self.type == "bgc" or (
+                self.type == "restoring" and list(self.restoring_forces) != ["sss"]
+            ):
+                raise ValueError(
+                    "convention='myroms' supports type='physics' and 'sss' restoring only."
+                )
+            if self.coarse_grid_mode == "always":
+                raise ValueError(
+                    "convention='myroms' does not support the coarse grid; use coarse_grid_mode='never'."
+                )
+            if self.type == "physics" and self.source["name"] != "ERA5":
+                raise ValueError(
+                    "convention='myroms' supports ERA5 physics only, which provides "
+                    "the sea level pressure written as `Pair`."
                 )
 
     def _determine_coarse_grid_usage(self, data):
@@ -627,6 +692,17 @@ class SurfaceForcing:
         )
         # Enforce double precision to ensure reproducibility
         data.convert_to_float64()
+
+        if self.convention == "myroms" and self.type == "physics":
+            # myroms reads relative humidity in percent. Computing it on the source
+            # grid keeps it within the source range when regridded. Sea level pressure
+            # (hPa) equals the surface pressure used for qair over the ocean.
+            vn = data.var_names
+            data.ds[vn["qair"]] = 100 * relative_humidity_from_specific_humidity(
+                data.ds[vn["qair"]],
+                data.ds[vn["Tair"]],
+                data.ds[data.var_names["pair"]],
+            )
 
         self._set_variable_info(data)
 
@@ -824,7 +900,13 @@ class SurfaceForcing:
                     raise ValueError(
                         "Cloud-based ERA5 access requires `use_dask=True`. Please enable Dask by setting `use_dask=True`."
                     )
-                data = dataset_cls(**data_dict)
+                data = dataset_cls(**data_dict, read_pair=self.convention == "myroms")
+                if self.convention == "myroms" and "pair" not in data.ds:
+                    raise ValueError(
+                        "convention='myroms' needs sea level pressure "
+                        f"(`{dataset_cls.pair_var_name}`) in the ERA5 source to write "
+                        "`Pair`; add it, or define ANA_PAIR in myroms and use 'ucla'."
+                    )
             elif source["name"] == "CONUS404":
                 if not self._regrid.use_xesmf:
                     raise ValueError(
@@ -877,9 +959,14 @@ class SurfaceForcing:
                     data = WOARestoringSurfaceDataset(**data_dict)
                 elif source["name"] == "UNIFIED":
                     data = UnifiedRestoringSurfaceDataset(**data_dict)
+                elif source["name"] == "GLORYS":
+                    # Only pass what the caller gave, so the dataclass owns the default.
+                    if "time_resolution" in source:
+                        data_dict["time_resolution"] = source["time_resolution"]
+                    data = GLORYSRestoringSurfaceDataset(**data_dict)
                 else:
                     raise ValueError(
-                        'Only "WOA" and "UNIFIED" are valid options for source["name"] when type is "restoring", and restoring_forces is ["sss"].'
+                        'Only "WOA", "UNIFIED" and "GLORYS" are valid options for source["name"] when type is "restoring", and restoring_forces is ["sss"].'
                     )
             if "sDIC" in restoring_forces:
                 if source["name"] == "SODA":
@@ -950,6 +1037,8 @@ class SurfaceForcing:
                     "validate": True,
                 },
             }
+            if self.convention == "myroms":
+                variable_info["pair"] = {**default_info, "validate": True}
         elif self.type == "bgc":
             if self.source["name"] == "MBL_co2":
                 variable_info = {}
@@ -1252,6 +1341,37 @@ class SurfaceForcing:
 
         return ds
 
+    def _to_myroms(self, ds):
+        """Convert to the variable names, units and time attributes read by myroms."""
+        if self.type == "physics":
+            # qair holds relative humidity, computed before regridding
+            ds["qair"] = ds["qair"].assign_attrs(
+                long_name="relative humidity at 2m", units="percentage"
+            )
+            # cm/day to kg m-2 s-1
+            ds["rain"] = (ds["rain"] * 10 / (24 * 3600)).assign_attrs(
+                long_name="total precipitation", units="kg m-2 s-1"
+            )
+            ds = ds.rename(
+                {
+                    "uwnd": "Uwind",
+                    "vwnd": "Vwind",
+                    "qair": "Qair",
+                    "lwrad": "lwrad_down",
+                    "pair": "Pair",
+                }
+            )
+            ds = set_myroms_time(ds, "time", self.model_reference_date)
+            if "rad_time" in ds:
+                ds = set_myroms_time(
+                    ds, "rad_time", self.model_reference_date, ["swrad", "lwrad_down"]
+                )
+        else:
+            ds = ds.rename({"sss": "SSS"})
+            ds = set_myroms_time(ds, "sss_time", self.model_reference_date)
+
+        return ds
+
     def _add_global_metadata(self, ds, applied_regrid: dict[str, str]):
         ds.attrs["title"] = "ROMS surface forcing file created by ROMS-Tools"
         # Include the version of roms-tools
@@ -1335,9 +1455,9 @@ class SurfaceForcing:
             with ProgressBar():
                 field = field.load()
 
-        if var_name in ["uwnd", "vwnd"]:
+        if var_name in ["uwnd", "vwnd", "Uwind", "Vwind"]:
             cmap_name = "RdBu_r"
-        elif var_name in ["swrad", "lwrad", "Tair", "qair"]:
+        elif var_name in ["swrad", "lwrad", "lwrad_down", "Tair", "qair", "Qair"]:
             cmap_name = "YlOrRd"
         else:
             cmap_name = "YlGnBu"
@@ -1409,6 +1529,7 @@ class SurfaceForcing:
             output_filenames,
             use_dask=self.use_dask,
             format=format,
+            convention=self.convention,
         )
 
         return saved_filenames

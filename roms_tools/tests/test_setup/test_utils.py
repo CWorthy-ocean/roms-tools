@@ -1452,6 +1452,7 @@ class TestForwardableFields:
             "regrid_method",
             "extrap_method",
             "extrap_kwargs",
+            "convention",
             "bottom_fill_blend_m",
         }
     )

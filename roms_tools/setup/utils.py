@@ -26,7 +26,7 @@ from scipy.spatial import cKDTree
 # Must precede the ``cache=True`` kernels below: numba picks the cache location
 # when the decorator runs.
 import roms_tools._numba_cache  # noqa: F401
-from roms_tools.constants import R_EARTH
+from roms_tools.constants import R_EARTH, UCLA_VSTRETCHING, UCLA_VTRANSFORM
 
 # Re-exported from the single-source-of-truth ``processing_methods`` module so that
 # existing ``from roms_tools.setup.utils import ...`` call sites keep working.
@@ -625,6 +625,9 @@ def cycle_to_times(
             )
         source = da
         query = np.clip(target, src.min(), src.max())  # hold the ends
+    # Interpolate in float64: xarray >= 2026.12 keeps float32 through ``interp``
+    # (earlier versions upcast), which changes results by float32 rounding.
+    source = source.astype(np.float64, copy=False)
 
     # One interpolation per calendar month of targets (see the docstring).
     blocks = month_aligned_time_chunks(
@@ -1067,6 +1070,21 @@ def get_variable_metadata():
             "long_name": "Tidal velocity in y-direction, complex part",
             "units": "m/s",
         },
+        "tide_Eamp": {"long_name": "Tidal elevation amplitude", "units": "m"},
+        "tide_Ephase": {"long_name": "Tidal elevation phase lag", "units": "degrees"},
+        "tide_Cmax": {
+            "long_name": "Tidal current ellipse semi-major axis",
+            "units": "m/s",
+        },
+        "tide_Cmin": {
+            "long_name": "Tidal current ellipse semi-minor axis",
+            "units": "m/s",
+        },
+        "tide_Cangle": {
+            "long_name": "Tidal current ellipse inclination from East",
+            "units": "degrees",
+        },
+        "tide_Cphase": {"long_name": "Tidal current phase lag", "units": "degrees"},
         "uwnd": {"long_name": "10 meter wind in x-direction", "units": "m/s"},
         "vwnd": {"long_name": "10 meter wind in y-direction", "units": "m/s"},
         "swrad": {
@@ -1079,6 +1097,7 @@ def get_variable_metadata():
         },
         "Tair": {"long_name": "air temperature at 2m", "units": "degrees Celsius"},
         "qair": {"long_name": "absolute humidity at 2m", "units": "kg/kg"},
+        "pair": {"long_name": "surface air pressure", "units": "millibar"},
         "rain": {"long_name": "total precipitation", "units": "cm/day"},
         "temp": {
             "long_name": "potential temperature",
@@ -2430,7 +2449,7 @@ def latlon_to_xyz(lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
     )
 
 
-def find_coastal_cells(mask: np.ndarray) -> np.ndarray:
+def find_coastal_cells(mask: np.ndarray, interior_only: bool = False) -> np.ndarray:
     """Identify coastal grid cells using a 4-neighbor convolution.
 
     A coastal cell is defined as a land cell (mask=0) that is adjacent to
@@ -2444,6 +2463,10 @@ def find_coastal_cells(mask: np.ndarray) -> np.ndarray:
     ----------
     mask : np.ndarray
         2D array of shape (eta_rho, xi_rho) where 1=ocean and 0=land.
+    interior_only : bool, optional
+        Whether to count only ocean cells inside the domain, not on its outer rows
+        and columns (as for myroms point sources), and to exclude land cells on
+        those rows and columns. Defaults to False.
 
     Returns
     -------
@@ -2452,9 +2475,18 @@ def find_coastal_cells(mask: np.ndarray) -> np.ndarray:
     """
     from scipy.ndimage import convolve
 
+    ocean = mask
+    if interior_only:
+        ocean = np.zeros_like(mask)
+        ocean[1:-1, 1:-1] = mask[1:-1, 1:-1]
+
     kernel = np.array([[0, 1, 0], [1, 0, 1], [0, 1, 0]])
-    faces = convolve(mask, kernel, mode="constant", cval=0.0)
-    return (1 - mask) * (faces > 0)
+    faces = convolve(ocean, kernel, mode="constant", cval=0.0)
+    coastal = (1 - mask) * (faces > 0)
+    if interior_only:
+        coastal[[0, -1], :] = 0
+        coastal[:, [0, -1]] = 0
+    return coastal
 
 
 def build_kdtree_from_latlon(lat, lon):
@@ -2689,6 +2721,34 @@ def add_time_info_to_ds(
     ds.encoding["unlimited_dims"] = time_name
 
     return ds, time
+
+
+def set_myroms_time(
+    ds: xr.Dataset,
+    time_name: str,
+    model_reference_date: datetime,
+    var_names: list[str] | None = None,
+) -> xr.Dataset:
+    """Set the time units and attributes read by myroms.
+
+    myroms only uses the reference date of time units containing "since", and
+    finds the time variable of each field from its ``time`` attribute. Climatologies
+    (with ``cycle_length``) keep units without a reference date, as in myroms
+    climatology files, since myroms cycles them from ``TIME_REF``.
+    """
+    if "cycle_length" not in ds[time_name].attrs:
+        ref = pd.Timestamp(model_reference_date)
+        units = f"{ds[time_name].attrs['units']} since {ref:%Y-%m-%d %H:%M:%S}"
+        ds[time_name].attrs["units"] = units
+        ds[time_name].encoding["units"] = units
+
+    if var_names is None:
+        time_dim = ds[time_name].dims[0]
+        var_names = [name for name in ds.data_vars if time_dim in ds[name].dims]
+    for name in var_names:
+        ds[name].attrs["time"] = time_name
+
+    return ds
 
 
 class NoAliasDumper(yaml.SafeDumper):
@@ -3181,7 +3241,18 @@ def pop_grid_data(grid_data: dict[str, Any]) -> dict[str, Any]:
     """
     for key in ("ds", "straddle", "verbose"):
         grid_data.pop(key, None)
+    # Vtransform and Vstretching are only recorded if they differ from UCLA-ROMS's
+    for key, default in [
+        ("vtransform", UCLA_VTRANSFORM),
+        ("vstretching", UCLA_VSTRETCHING),
+    ]:
+        if grid_data.get(key) in (None, default):
+            grid_data.pop(key, None)
     return grid_data
+
+
+# Fields only recorded for myroms, so UCLA-ROMS YAML is unchanged
+_OMIT_IF_DEFAULT = {"convention": "ucla", "myroms_point_source": None}
 
 
 def to_dict(forcing_object, exclude: list[str] | None = None) -> dict:
@@ -3241,6 +3312,8 @@ def to_dict(forcing_object, exclude: list[str] | None = None) -> dict:
             continue
 
         value = getattr(forcing_object, name)
+        if name in _OMIT_IF_DEFAULT and value == _OMIT_IF_DEFAULT[name]:
+            continue
 
         if name in {"source", "bgc_source"}:
             forcing_data[name] = serialize_source_dict(value)

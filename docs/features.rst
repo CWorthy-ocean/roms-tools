@@ -50,6 +50,21 @@ To generate the model inputs, ``ROMS-Tools`` automates several intermediate proc
 
 * **Data streaming**: ERA5 and CONUS404 atmospheric data can be accessed directly from the cloud, removing the need for users to pre-download large datasets locally. Similar streaming capabilities may be implemented for other datasets in the future.
 
+.. _myroms:
+
+myroms
+~~~~~~
+
+``ROMS-Tools`` writes input files for UCLA-ROMS by default. It can also write them for myroms, the ROMS distributed at https://www.myroms.org and often called Rutgers ROMS. Grids made by the myroms tools can be loaded with ``Grid(filename=...)``, including the myroms vertical coordinate options (``vtransform``, ``vstretching``). Set ``convention="myroms"`` to write these inputs as read by myroms:
+
+* ``Grid.save(..., convention="myroms")`` writes the classic ROMS grid variables that myroms requires.
+* ``InitialConditions`` and ``BoundaryForcing`` (physics only).
+* ``SurfaceForcing`` (``type="physics"`` from ERA5, and ``"sss"`` restoring): ``Qair`` as relative humidity in percent, ``Pair`` from ERA5 sea level pressure, and ``lwrad_down``, which requires ``LONGWAVE_OUT``.
+* ``TidalForcing``: tidal elevation and current ellipses, following ``frc_tides.cdl``.
+* ``RiverForcing``: point sources following ``frc_rivers.cdl``, ``LwSrc`` (no momentum) by default or ``LuvSrc`` with ``myroms_point_source="LuvSrc"``.
+
+Time units include ``model_reference_date``, so ``TIME_REF`` in ``ocean.in`` does not need to match it. Climatologies are cycled from ``TIME_REF``, as in myroms climatology files, so for them ``TIME_REF`` must fall on the same day of the year as ``model_reference_date`` (e.g. both on January 1). BGC inputs, CDR forcing and nesting are for UCLA-ROMS (MARBL) only.
+
 Postprocessing and Analysis
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

@@ -521,6 +521,80 @@ def test_regrid_with_custom_depth_levels(roms_output_fixture, request):
     np.allclose(ds_regridded.depth, depth_levels, atol=0.0)
 
 
+def _assert_unchanged(regridded: xr.DataArray, source: xr.DataArray) -> None:
+    """Dims, dtype, attrs and values (bitwise, NaN-aware) match the source."""
+    assert regridded.dims == source.dims
+    assert regridded.dtype == source.dtype
+    assert regridded.attrs == source.attrs
+    np.testing.assert_array_equal(regridded.values, source.values, strict=True)
+
+
+@pytest.mark.parametrize(
+    "var_names",
+    [["ocean_time"], ["time_step"], ["ocean_time", "time_step"]],
+)
+@pytest.mark.skipif(xesmf is None, reason="xesmf required")
+def test_regrid_metadata_only_selection(roms_output_from_restart_file, var_names):
+    """Selecting only variables without horizontal dimensions returns them
+    unchanged on the same target coordinates as a horizontal selection.
+    """
+    roms_output = roms_output_from_restart_file
+    ds_regridded = roms_output.regrid(var_names=var_names)
+    reference = roms_output.regrid(var_names=["zeta"])
+
+    assert set(ds_regridded.data_vars) == set(var_names)
+    for name in var_names:
+        _assert_unchanged(ds_regridded[name], roms_output.ds[name])
+    for coord in ("lat", "lon"):
+        xr.testing.assert_identical(ds_regridded[coord], reference[coord])
+    assert ds_regridded["time"].attrs == {"long_name": "Time"}
+
+
+@pytest.mark.parametrize(
+    "var_names", [None, [], ["temp", "ocean_time", "zeta", "time_step"]]
+)
+@pytest.mark.skipif(xesmf is None, reason="xesmf required")
+def test_regrid_preserves_non_horizontal_variables(
+    roms_output_from_restart_file, var_names
+):
+    """Default, empty and mixed selections return non-horizontal variables with
+    their original dims, dtype, attrs and values, and leave the regridded
+    horizontal variables unaffected by their presence.
+    """
+    roms_output = roms_output_from_restart_file
+    ds_regridded = roms_output.regrid(var_names=var_names)
+
+    for name in ("ocean_time", "time_step"):
+        _assert_unchanged(ds_regridded[name], roms_output.ds[name])
+
+    horizontal_only = roms_output.regrid(var_names=["temp", "zeta"])
+    for name in ("temp", "zeta"):
+        xr.testing.assert_identical(ds_regridded[name], horizontal_only[name])
+
+
+@pytest.mark.skipif(xesmf is None, reason="xesmf required")
+def test_regrid_preserves_scalar_and_auxiliary_dim_variables(
+    roms_output_from_restart_file,
+):
+    """A 0-d variable and a non-horizontal variable with a non-time auxiliary
+    dimension are returned unchanged next to regridded fields.
+    """
+    roms_output = roms_output_from_restart_file
+    roms_output.ds["rho0"] = xr.DataArray(
+        np.float32(1025.0), attrs={"long_name": "reference density", "units": "kg m-3"}
+    )
+    roms_output.ds["layer_flags"] = xr.DataArray(
+        np.arange(4 * roms_output.ds.sizes["time"], dtype=np.int16).reshape(-1, 4),
+        dims=("time", "flag"),
+        attrs={"long_name": "auxiliary integer flags"},
+    )
+    ds_regridded = roms_output.regrid(var_names=["rho0", "layer_flags", "zeta"])
+
+    for name in ("rho0", "layer_flags"):
+        _assert_unchanged(ds_regridded[name], roms_output.ds[name])
+    assert ds_regridded["zeta"].dims == ("time", "lat", "lon")
+
+
 @pytest.fixture
 def roms_output_with_cdr_vars(roms_output_from_two_restart_files):
     """Adds minimal CDR variables to the ROMSOutput dataset."""
@@ -590,3 +664,36 @@ def test_cdr_metrics_computes_and_plots(roms_output_with_cdr_vars):
         roms_output_with_cdr_vars.cdr_metrics()
 
     plt.close("all")
+
+
+@pytest.mark.skipif(xesmf is None, reason="xesmf required")
+@pytest.mark.parametrize(
+    "var_names",
+    [
+        ["layer_reference"],
+        ["layer_reference", "zeta"],
+        ["layer_reference", "temp"],
+    ],
+)
+def test_regrid_preserves_non_horizontal_vertical_variable(
+    roms_output_from_restart_file, var_names
+):
+    output = roms_output_from_restart_file
+    output.ds["layer_reference"] = xr.DataArray(
+        np.arange(output.ds.sizes["s_rho"], dtype=np.float64),
+        dims=("s_rho",),
+        attrs={"long_name": "Non-horizontal layer reference"},
+    )
+
+    expected = output.ds["layer_reference"].copy(deep=True)
+
+    result = output.regrid(
+        var_names=var_names,
+        depth_levels=[10.0, 50.0, 100.0],
+    )
+
+    actual = result["layer_reference"]
+    assert actual.dims == expected.dims
+    assert actual.dtype == expected.dtype
+    assert actual.attrs == expected.attrs
+    np.testing.assert_array_equal(actual.values, expected.values, strict=True)

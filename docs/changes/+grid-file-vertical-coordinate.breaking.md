@@ -1,1 +1,0 @@
-`Grid(filename=...)` no longer gives a grid file without a vertical coordinate the defaults `N=100`, `theta_s=5`, `theta_b=2` and `hc=300`; pass them for anything that needs depths, such as initial conditions, boundary and CDR forcing, BGC grooming or `plot_vertical_coordinate`.

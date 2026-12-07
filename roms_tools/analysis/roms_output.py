@@ -643,7 +643,7 @@ class ROMSOutput(ROMSDataset):
         # Vertical regridding
         if "s_rho" in ds.dims:
             vertical_regrid = VerticalRegrid(ds, source_dim="s_rho")
-            for var in var_names or ds.data_vars:
+            for var in ds.data_vars:
                 if "s_rho" in ds[var].dims:
                     attrs = ds[var].attrs
                     regridded = vertical_regrid.apply(

@@ -1883,6 +1883,34 @@ def _f2c_xdir(f):
     return fc
 
 
+def _circular_neighbor_mean(
+    lon: xr.DataArray, dim_in: str, dim_out: str
+) -> xr.DataArray:
+    """Average each longitude with its previous neighbor along the shorter arc.
+
+    Matches ``interpolate_from_rho_to_u`` / ``interpolate_from_rho_to_v``
+    (``0.5 * (lon + previous)``), except that a previous neighbor more than 180
+    degrees away is first shifted by a multiple of 360 degrees. Pairs closer than
+    180 degrees are unchanged, so their averages are bit-for-bit the same as the
+    plain neighbor average.
+    """
+    lon = lon.drop_vars([c for c in ("lat_rho", "lon_rho") if c in lon.coords])
+    prev = lon.shift({dim_in: 1})
+    prev = prev + 360.0 * np.round((lon - prev) / 360.0)
+    mid = 0.5 * (lon + prev)
+    mid = mid.isel({dim_in: slice(1, None)}).swap_dims({dim_in: dim_out})
+    return mid.drop_vars([c for c in (dim_in, "eta_rho", "xi_rho") if c in mid.coords])
+
+
+def _wrap_outside_window(lon: xr.DataArray, lon_low: float) -> xr.DataArray:
+    """Shift values outside ``[lon_low, lon_low + 360)`` by multiples of 360 degrees.
+
+    Values inside the window are returned unchanged.
+    """
+    outside = (lon < lon_low) | (lon >= lon_low + 360.0)
+    return xr.where(outside, lon_low + np.mod(lon - lon_low, 360.0), lon)
+
+
 def _add_lat_lon_at_velocity_points(ds, straddle):
     """Adds latitude and longitude coordinates at velocity points (u and v points) to
     the dataset. This function computes approximate latitude and longitude values at u
@@ -1915,14 +1943,19 @@ def _add_lat_lon_at_velocity_points(ds, straddle):
     lat_rho = ds["lat_rho"]
 
     lat_u = interpolate_from_rho_to_u(lat_rho)
-    lon_u = interpolate_from_rho_to_u(lon_rho)
+    lon_u = _circular_neighbor_mean(lon_rho, "xi_rho", "xi_u")
     lat_v = interpolate_from_rho_to_v(lat_rho)
-    lon_v = interpolate_from_rho_to_v(lon_rho)
+    lon_v = _circular_neighbor_mean(lon_rho, "eta_rho", "eta_v")
 
     if straddle:
         # convert back to range [0, 360]
-        lon_u = xr.where(lon_u < 0, lon_u + 360, lon_u)
-        lon_v = xr.where(lon_v < 0, lon_v + 360, lon_v)
+        lon_u = _wrap_outside_window(lon_u, 0.0)
+        lon_v = _wrap_outside_window(lon_v, 0.0)
+    else:
+        # keep midpoints in the longitude window of the rho points
+        lon_low = float(ds["lon_rho"].min())
+        lon_u = _wrap_outside_window(lon_u, lon_low)
+        lon_v = _wrap_outside_window(lon_v, lon_low)
 
     lat_u.attrs = {"long_name": "latitude of u-points", "units": "degrees North"}
     lon_u.attrs = {"long_name": "longitude of u-points", "units": "degrees East"}

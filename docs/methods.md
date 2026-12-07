@@ -79,8 +79,8 @@ ROMS uses a terrain-following vertical coordinate system. The vertical coordinat
 | Parameter                     | Description                                                | Unit | Constraint             |
 |-------------------------------|------------------------------------------------------------|------|-------------------------|
 | $N$                            | Number of vertical layers                                  | -    | -                       |
-| $\theta_s$                          | Surface control parameter                                  | -    | $0 < \theta_s ≤ 10$          |
-| $\theta_b$                          | Bottom control parameter                                   | -    | $0 < \theta_b ≤ 10$
+| $\theta_s$                          | Surface control parameter                                  | -    | $0 ≤ \theta_s ≤ 10$          |
+| $\theta_b$                          | Bottom control parameter                                   | -    | $0 ≤ \theta_b ≤ 10$
 | $h_c$                          | Critical depth                                             | m    | -                       |
 
 Following {cite}`shchepetkin_correction_2009` (see also Figure 2 in {cite}`lemarie_are_2012`), these parameters are used to create the vertical coordinate system as follows:
@@ -105,7 +105,7 @@ Following {cite}`shchepetkin_correction_2009` (see also Figure 2 in {cite}`lemar
    C(\sigma) = \frac{\exp(\theta_b C(\sigma))-1}{1-\exp(-\theta_b)}
    $$
 
-   The first equation corresponds to the surface refinement function, while the second describes the bottom refinement function. $C(\sigma)$ is a non-dimensional, monotonic function ranging from $-1 ≤ C(\sigma) ≤ 0$.
+   The first equation corresponds to the surface refinement function, while the second describes the bottom refinement function. For $\theta_s = 0$ the first equation is replaced by its limit $C(\sigma) = -\sigma^2$, and for $\theta_b = 0$ the second is skipped. $C(\sigma)$ is a non-dimensional, monotonic function ranging from $-1 ≤ C(\sigma) ≤ 0$.
 
 3. **Layer Depths**: The layer and interface depths are computed as:
 

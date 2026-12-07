@@ -2,6 +2,49 @@
 
 <!-- towncrier release notes start -->
 
+## 5.5.0
+
+### Breaking Changes
+
+* `Grid(filename=...)` no longer gives a grid file without a vertical coordinate the defaults `N=100`, `theta_s=5`, `theta_b=2` and `hc=300`; pass them for anything that needs depths, such as initial conditions, boundary and CDR forcing, BGC grooming or `plot_vertical_coordinate`. ([#753](https://github.com/CWorthy-ocean/roms-tools/pull/753))
+
+### New Features
+
+* Add `CarbonateSensitivity`, which computes the eta (dDIC/dALK) and beta (dDIC/dCO2) carbonate sensitivities from ROMS-MARBL control-run output and saves them to monthly files for CDR-LiTE. See the new "Making carbonate sensitivities for CDR-LiTE" example. ([#687](https://github.com/CWorthy-ocean/roms-tools/pull/687))
+  * roms-tools now depends on PyCO2SYS (`>=1.8,<2`).
+  * Pass the run's initial conditions file as `ic_path` when the history and BGC files hold averaged output, which has no record at the start time. Its time must be the start of the first averaging window.
+  * Averaged output must come from ucla-roms 0.16.0 or later, which writes each record's averaging window (`avg_begin_time`, `avg_end_time`). Each averaged eta and beta record is stamped at the middle of its window, as ucla-roms stamps its averaged `_cdrgas` records, and the last window is repeated at the end of the run, so the files cover the whole run.
+  * For runs of months or years, pass `use_dask=True`: eta and beta are then computed one record at a time as `save` writes each month, so memory use does not grow with the length of the run.
+* `SurfaceForcing` accepts `"GLORYS"` as a source for surface-salinity restoring (`type="restoring"`, `restoring_forces=["sss"]`), giving a time-varying target from daily GLORYS files as monthly means (default) or daily records (`source["time_resolution"]`). ([#739](https://github.com/CWorthy-ocean/roms-tools/pull/739))
+* Write inputs for myroms (the ROMS at https://www.myroms.org, often called Rutgers ROMS) with `convention="myroms"` in `Grid.save`, `InitialConditions`, `BoundaryForcing`, `SurfaceForcing`, `TidalForcing` and `RiverForcing`. ([#753](https://github.com/CWorthy-ocean/roms-tools/pull/753))
+  * Grids made for myroms load with `Grid(filename=...)`, including its vertical coordinate options `vtransform` (1 or 2) and `vstretching` (1 to 5).
+  * `Grid.save(..., convention="myroms")` adds the classic grid variables (`xl`, `el`, `dndx`, `dmde` and the psi-point variables) that myroms requires.
+  * Rivers are written as `LwSrc` sources by default, or as `LuvSrc` sources with `myroms_point_source="LuvSrc"`.
+
+### Bug Fixes
+
+* Regenerate any grid you made with roms-tools 2.1.0 through 5.4.0 whose xi axis points westward anywhere, together with its forcing: the grid's `angle` was 180 degrees off in those cells, which reversed surface winds and the currents in initial-condition, boundary, tidal and nesting files there. ([#737](https://github.com/CWorthy-ocean/roms-tools/pull/737))
+  * This includes grids rotated by more than about 90 degrees, large high-latitude grids rotated by less (a 3000 km grid centered at 70°N and rotated by 60 degrees has more than a tenth of its cells reversed), and grids that reach within about a degree of a pole, even unrotated.
+  * To check a grid file, load it with `Grid(filename=...)`, which keeps the angle stored in the file and now logs a warning naming how many cells are reversed. Regenerate an affected grid from its parameters (`Grid(nx=..., ...)` or `Grid.from_yaml`), not from the file.
+  * `ROMSOutput` rotates velocities to east and north with the grid's angle, so analyze output with the regenerated grid.
+* Regenerate any child grid that extends beyond its parent grid over land and was aligned with roms-tools 3.3.0 through 5.4.0, along with its forcing: its depth `h` was NaN outside the parent, so ucla-roms stopped with a BLOWUP at the first step. ([#738](https://github.com/CWorthy-ocean/roms-tools/pull/738))
+  * Those points now keep the child grid's own depth and mask, and `align_grids` logs a warning with their count.
+  * `align_grids` now raises an error if any ocean point of the child grid lies outside the parent grid, including points behind a closed boundary; the error gives their index range. Such grids already had NaN depths at those points, so no working setup is affected.
+* Regenerate the nesting file of any nested run whose child boundary file holds NaN: roms-tools 2.1.0 through 5.4.0 could map child boundary points where ucla-roms has only parent land to interpolate from. ([#740](https://github.com/CWorthy-ocean/roms-tools/pull/740))
+  * Such points, mostly u- and v-points when the parent and child vertical grids differ, now take the parent indices of the nearest valid point on the same boundary.
+  * If no point on a child boundary is valid, `make_nesting_info` now raises an error naming the boundary.
+* `Grid(filename=...)` now loads grid files whose `title` attribute was not written by ROMS-Tools, instead of failing to read the domain center from it. ([#753](https://github.com/CWorthy-ocean/roms-tools/pull/753))
+* `Grid` no longer silently replaces `theta_s=0`, `theta_b=0` or `hc=0` with its defaults: `hc=0` is now used, and a zero `theta_s` or `theta_b` raises an error. ([#753](https://github.com/CWorthy-ocean/roms-tools/pull/753))
+* Fields interpolated in time from a climatology (initial conditions, the surface radiation correction, and BGC boundary forcing with a density interpolation method) are again computed in double precision, so with xarray 2026.12 or later they match what earlier xarray versions gave instead of differing in the last float32 digit. ([#754](https://github.com/CWorthy-ocean/roms-tools/pull/754))
+
+### Improvements
+
+* `ROMSOutput` takes the vertical coordinate from the model output when its grid has none. ([#753](https://github.com/CWorthy-ocean/roms-tools/pull/753))
+
+### Miscellaneous
+
+* Release-note fragments now go in `docs/changes/` instead of `changes/`. ([#736](https://github.com/CWorthy-ocean/roms-tools/pull/736))
+
 ## 5.4.0
 
 ### Breaking Changes

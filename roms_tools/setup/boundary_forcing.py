@@ -10,6 +10,7 @@ import numpy as np
 import xarray as xr
 
 from roms_tools import Grid
+from roms_tools.constants import Convention, validate_convention
 from roms_tools.datasets.lat_lon_datasets import (
     CESMBGCDataset,
     GLODAPv2BGCDataset,
@@ -73,6 +74,7 @@ from roms_tools.setup.utils import (
     physics_time_view,
     pop_grid_data,
     preflight_esper_sources,
+    set_myroms_time,
     substitute_nans_by_fillvalue,
     to_dict,
     wet_mask,
@@ -87,7 +89,7 @@ from roms_tools.utils import (
     save_datasets,
     transpose_dimensions,
 )
-from roms_tools.vertical_coordinate import compute_depth
+from roms_tools.vertical_coordinate import compute_depth, get_vertical_coordinate
 
 #: Which dataset class implements each ``source["name"]``, per forcing type. This is the
 #: single source of truth for *which source names BoundaryForcing supports*: both
@@ -245,6 +247,11 @@ class BoundaryForcingSource:
         Indicates whether to skip validation checks in the processed data. When set to True,
         the validation process that ensures no NaN values exist at wet points
         in the processed dataset is bypassed. Defaults to False.
+    convention : {"ucla", "myroms"}, optional
+        ROMS version the boundary forcing is written for. ``"myroms"`` writes
+        ``bry_time`` in "days since ``model_reference_date``" and a ``time`` attribute
+        on each variable, as read by myroms (https://www.myroms.org). Only
+        ``type="physics"`` is supported. Defaults to ``"ucla"``.
     bgc_interpolation_method : str, optional
         Vertical interpolation method for BGC tracers (only used when ``type='bgc'``).
         One of:
@@ -322,6 +329,8 @@ class BoundaryForcingSource:
     treated as ``"inverse_dist"``. Ignored when ``prefill`` is set."""
     extrap_kwargs: dict | None = None
     """Method-specific options for ``extrap_method`` (e.g. ``num_src_pnts``/``dist_exponent``)."""
+    convention: Convention = "ucla"
+    """ROMS version the boundary forcing is written for."""
     bottom_fill_blend_m: float = BOTTOM_FILL_BLEND_M
     """Blend length (m) below the source bottom, over which a tracer in a cell deeper than
     the source column goes from the column's own bottom value to the value of the nearest
@@ -770,6 +779,9 @@ class BoundaryForcingSource:
         # substitute NaNs over land by a fill value to avoid blow-up of ROMS
         ds = self._fill_nans_over_land(ds)
 
+        if self.convention == "myroms":
+            ds = set_myroms_time(ds, "bry_time", self.model_reference_date)
+
         self.ds = ds
 
     def _fill_nans_over_land(self, ds):
@@ -1110,6 +1122,8 @@ class BoundaryForcingSource:
                 "Both `start_time` and `end_time` must be provided together as datetime objects or both should be None."
             )
 
+        get_vertical_coordinate(self.grid.ds)  # fail early if the grid has none
+
         if self.start_time is None and self.end_time is None:
             logging.warning(
                 "Both `start_time` and `end_time` are None. No time filtering will be applied to the source data."
@@ -1120,6 +1134,10 @@ class BoundaryForcingSource:
         # -------------------------------------------------------
         if self.type not in {"physics", "bgc"}:
             raise ValueError("`type` must be either 'physics' or 'bgc'.")
+
+        validate_convention(self.convention)
+        if self.convention == "myroms" and self.type == "bgc":
+            raise ValueError("convention='myroms' supports type='physics' only.")
 
         if self.type == "physics" and self.use_vars is not None:
             raise ValueError("`use_vars` only applies when `type='bgc'`.")
@@ -1444,14 +1462,8 @@ class BoundaryForcingSource:
             else:
                 h = self.grid.ds["h"].isel(**self.bdry_coords["rho"][direction])
 
-            if depth_type == "layer":
-                depth = compute_depth(
-                    zeta, h, self.grid.hc, self.grid.ds.Cs_r, self.grid.ds.sigma_r
-                )
-            else:
-                depth = compute_depth(
-                    zeta, h, self.grid.hc, self.grid.ds.Cs_w, self.grid.ds.sigma_w
-                )
+            Cs, sigma, _, vtransform = get_vertical_coordinate(self.grid.ds, depth_type)
+            depth = compute_depth(zeta, h, self.grid.hc, Cs, sigma, vtransform)
 
             # Add metadata
             depth.attrs.update(
@@ -1778,6 +1790,7 @@ class BoundaryForcingSource:
             use_dask=self.use_dask,
             format=format,
             serialize_dask=serialize_dask,
+            convention=self.convention,
             # ESPER's chunks are few, large and uneven, and it prints per chunk --
             # the dask bar is misleading and collides with those prints. Cosmetic
             # only; scheduling is untouched. See save_datasets' `show_progress`.
@@ -1900,7 +1913,7 @@ class BoundaryForcing:
     grid, start_time, end_time, boundaries, prefill, prefill_kwargs, regrid_method,
     extrap_method, extrap_kwargs, bottom_fill_blend_m, apply_2d_horizontal_fill,
     model_reference_date, use_dask, chunks, initial_slice_bounds, bypass_validation,
-    start_time_pad, end_time_pad
+    start_time_pad, end_time_pad, convention
         Forwarded to the internal physics :class:`BoundaryForcingSource` (and, for
         the fields that apply to a lat/lon bgc source too, to each bgc companion).
         See :class:`BoundaryForcingSource` for the full description of each.
@@ -2017,6 +2030,8 @@ class BoundaryForcing:
     bgc_interpolation_method: str = "depth"
     """Wrapper-level default vertical interpolation method for BGC tracers;
     overridden per-source by that source's own entry in ``bgc_sources``."""
+    convention: Convention = "ucla"
+    """ROMS version the boundary forcing is written for."""
 
     # `compare=False`: these hold constituent `BoundaryForcingSource` objects,
     # each carrying a computed `xr.Dataset` -- see the `ds` field's own comment
@@ -2038,6 +2053,8 @@ class BoundaryForcing:
         # (None, an instance, an unrelated class) should fail here, not after
         # the physics regrid has already been paid for.
         bgc_sources = self.bgc_sources or []
+        if self.convention == "myroms" and bgc_sources:
+            raise ValueError("convention='myroms' does not support BGC sources.")
         if not isinstance(self.groom, bool):
             raise TypeError(f"`groom` must be True or False, got {self.groom!r}.")
         # Fail on bad or contradictory settings before any regrid.

@@ -662,7 +662,7 @@ class ROMSOutput(ROMSDataset):
         # Vertical regridding of horizontal fields only
         vertical_vars = [
             var
-            for var in (var_names or ds.data_vars)
+            for var in ds.data_vars
             if var not in non_horizontal and "s_rho" in ds[var].dims
         ]
         if vertical_vars:

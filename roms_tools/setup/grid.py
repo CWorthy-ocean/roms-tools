@@ -12,7 +12,14 @@ import xarray as xr
 import yaml
 from matplotlib.axes import Axes
 
-from roms_tools.constants import MAXIMUM_GRID_SIZE, R_EARTH
+from roms_tools.constants import (
+    MAXIMUM_GRID_SIZE,
+    R_EARTH,
+    UCLA_VSTRETCHING,
+    UCLA_VTRANSFORM,
+    Convention,
+    validate_convention,
+)
 from roms_tools.plot import plot
 from roms_tools.setup.mask import add_mask, add_velocity_masks
 from roms_tools.setup.topography import add_topography
@@ -32,7 +39,11 @@ from roms_tools.utils import (
     interpolate_from_rho_to_v,
     save_datasets,
 )
-from roms_tools.vertical_coordinate import compute_depth_coordinates, sigma_stretch
+from roms_tools.vertical_coordinate import (
+    compute_depth_coordinates,
+    get_vertical_coordinate,
+    sigma_stretch,
+)
 
 
 @dataclass(kw_only=True)
@@ -80,15 +91,28 @@ class Grid:
     hmin : float, optional
        The minimum ocean depth (in meters). The default is 5.0.
     N : int, optional
-        The number of vertical levels. The default is 100.
+        The number of vertical levels. The default for a new grid is 100.
     theta_s : float, optional
-        The surface control parameter. Must satisfy 0 < theta_s <= 10. The default is 5.0.
+        The surface control parameter. Must satisfy 0 < theta_s <= 10 for `vstretching`
+        4 and 5. The default for a new grid is 5.0.
     theta_b : float, optional
-        The bottom control parameter. Must satisfy 0 < theta_b <= 10. The default is 2.0.
+        The bottom control parameter. Must satisfy 0 < theta_b <= 10 for `vstretching`
+        4 and 5. The default for a new grid is 2.0.
     hc : float, optional
-        The critical depth (in meters). The default is 300.0.
+        The critical depth (in meters). The default for a new grid is 300.0.
+    vtransform : int, optional
+        The ROMS vertical transformation equation (``Vtransform``), 1 or 2. The default
+        is 2, the only option in UCLA-ROMS.
+    vstretching : int, optional
+        The ROMS vertical stretching function (``Vstretching``), 1 to 5. The default is
+        4, the only option in UCLA-ROMS.
     verbose: bool, optional
         Indicates whether to print grid generation steps with timing. Defaults to False.
+    filename : str or Path, optional
+        An existing grid file to load instead of generating a new grid. The vertical
+        coordinate parameters are then read from the file. If the file has none, they
+        are not assumed: pass `N`, `theta_s`, `theta_b` and `hc` (and `vtransform` and
+        `vstretching` for myroms) if the vertical coordinate is needed.
 
     Raises
     ------
@@ -119,6 +143,10 @@ class Grid:
     """The bottom control parameter."""
     hc: float | None = None
     """The critical depth (in meters)."""
+    vtransform: int | None = None
+    """The ROMS vertical transformation equation (``Vtransform``)."""
+    vstretching: int | None = None
+    """The ROMS vertical stretching function (``Vstretching``)."""
     topography_source: dict[str, str | Path | list[str | Path]] | None = None
     """Dictionary specifying the source of the topography data."""
     mask_shapefile: str | Path | None = None
@@ -165,6 +193,8 @@ class Grid:
                 theta_b=self.theta_b,
                 hc=self.hc,
                 N=self.N,
+                vtransform=self.vtransform,
+                vstretching=self.vstretching,
                 verbose=self.verbose,
             )
 
@@ -173,9 +203,16 @@ class Grid:
         else:
             # assign defaults here for non-required params
             self.N = self.N or 100
-            self.theta_s = self.theta_s or 5.0
-            self.theta_b = self.theta_b or 2.0
-            self.hc = self.hc or 300.0
+            self.theta_s = 5.0 if self.theta_s is None else self.theta_s
+            self.theta_b = 2.0 if self.theta_b is None else self.theta_b
+            self.hc = 300.0 if self.hc is None else self.hc
+            self.vtransform = (
+                UCLA_VTRANSFORM if self.vtransform is None else self.vtransform
+            )
+            self.vstretching = (
+                UCLA_VSTRETCHING if self.vstretching is None else self.vstretching
+            )
+            _check_vertical_options(self.vtransform, self.vstretching)
 
             self._input_checks()
 
@@ -209,6 +246,8 @@ class Grid:
                 theta_b=self.theta_b,
                 hc=self.hc,
                 verbose=self.verbose,
+                vtransform=self.vtransform,
+                vstretching=self.vstretching,
             )
 
             self.parent_info = None
@@ -369,7 +408,14 @@ class Grid:
             self.hmin = hmin
 
     def update_vertical_coordinate(
-        self, N=None, theta_s=None, theta_b=None, hc=None, verbose=False
+        self,
+        N=None,
+        theta_s=None,
+        theta_b=None,
+        hc=None,
+        verbose=False,
+        vtransform=None,
+        vstretching=None,
     ) -> None:
         """Create vertical coordinate variables for the ROMS grid.
 
@@ -388,23 +434,42 @@ class Grid:
             S-coordinate bottom control parameter.
             If not provided, `theta_b` will remain unchanged (i.e., the existing value will not be overwritten).
         hc : float
-            Critical depth (m) used in ROMS vertical coordinate stretching.
+            Critical depth (m) used in ROMS vertical coordinate stretching. With
+            `vtransform` 1, ROMS uses the smaller of `hc` (``Tcline``) and the minimum depth.
             If not provided, `hc` will remain unchanged (i.e., the existing value will not be overwritten).
         verbose: bool, optional
             Indicates whether to print vertical coordinate generation steps with timing. Defaults to False.
+        vtransform : int, optional
+            ROMS vertical transformation equation, 1 or 2.
+            If not provided, `vtransform` will remain unchanged.
+        vstretching : int, optional
+            ROMS vertical stretching function, 1 to 5.
+            If not provided, `vstretching` will remain unchanged.
 
         Returns
         -------
         None
             This method modifies the dataset in place by adding vertical coordinate variables.
         """
-        N = N or self.N
-        theta_s = theta_s or self.theta_s
-        theta_b = theta_b or self.theta_b
-        hc = hc or self.hc
+        N = self.N if N is None else N
+        theta_s = self.theta_s if theta_s is None else theta_s
+        theta_b = self.theta_b if theta_b is None else theta_b
+        hc = self.hc if hc is None else hc
+        vtransform = self.vtransform if vtransform is None else vtransform
+        vstretching = self.vstretching if vstretching is None else vstretching
+        _check_vertical_options(vtransform, vstretching)
+
+        if vtransform == 1:
+            # ROMS uses hc = min(hmin, Tcline) with Vtransform 1
+            min_depth = max(float(self.ds.h.min()), 0.0)
+            if hc > min_depth:
+                logging.warning(
+                    f"Using hc = {min_depth} (the minimum depth) since vtransform = 1."
+                )
+                hc = min_depth
 
         with Timed(
-            f"=== Preparing the vertical coordinate system using N = {N}, theta_s = {theta_s}, theta_b = {theta_b}, hc = {hc} ===",
+            f"=== Preparing the vertical coordinate system using N = {N}, theta_s = {theta_s}, theta_b = {theta_b}, hc = {hc}, vtransform = {vtransform}, vstretching = {vstretching} ===",
             verbose=verbose,
         ):
             ds = self.ds
@@ -426,8 +491,8 @@ class Grid:
                 if var in ds.variables:
                     ds = ds.drop_vars(var)
 
-            cs_r, sigma_r = sigma_stretch(theta_s, theta_b, N, "r")
-            cs_w, sigma_w = sigma_stretch(theta_s, theta_b, N, "w")
+            cs_r, sigma_r = sigma_stretch(theta_s, theta_b, N, "r", vstretching)
+            cs_w, sigma_w = sigma_stretch(theta_s, theta_b, N, "w", vstretching)
 
             ds["sigma_r"] = sigma_r.astype(np.float32)
             ds["sigma_r"].attrs["long_name"] = (
@@ -452,12 +517,23 @@ class Grid:
             ds.attrs["theta_s"] = np.float32(theta_s)
             ds.attrs["theta_b"] = np.float32(theta_b)
             ds.attrs["hc"] = np.float32(hc)
+            # only recorded if they differ from UCLA-ROMS's
+            for name, value, default in [
+                ("Vtransform", vtransform, UCLA_VTRANSFORM),
+                ("Vstretching", vstretching, UCLA_VSTRETCHING),
+            ]:
+                if value == default:
+                    ds.attrs.pop(name, None)
+                else:
+                    ds.attrs[name] = value
 
             self.ds = ds
             self.theta_s = theta_s
             self.theta_b = theta_b
             self.hc = hc
             self.N = N
+            self.vtransform = vtransform
+            self.vstretching = vstretching
 
     def _straddle(self) -> None:
         """Check if the Greenwich meridian goes through the domain.
@@ -631,6 +707,9 @@ class Grid:
             layer_contours = False
             add_colorbar = True
         else:
+            get_vertical_coordinate(
+                self.ds
+            )  # raises if there is no vertical coordinate
             field = xr.zeros_like(self.ds.s_rho * self.ds["h"])
             field.attrs["long_name"] = "layer depth at rho-points"
             layer_contours = True
@@ -652,6 +731,7 @@ class Grid:
         self,
         filepath: str | Path,
         format: NetCDFFormat = DEFAULT_NETCDF_FORMAT,
+        convention: Convention = "ucla",
     ) -> None:
         """Save the grid information to a NetCDF file.
 
@@ -661,12 +741,16 @@ class Grid:
             The base path or filename where the dataset should be saved.
         format : {"NETCDF4", "NETCDF3_CLASSIC", "NETCDF3_64BIT_OFFSET", "NETCDF3_64BIT_DATA"}, optional
             NetCDF file format. Defaults to ``"NETCDF4"``.
+        convention : {"ucla", "myroms"}, optional
+            ROMS convention to write the file for. ``"myroms"`` also writes the classic ROMS grid variables ``xl``, ``el``, ``dndx``, ``dmde``, ``mask_psi``, ``lon_psi`` and ``lat_psi`` that myroms (https://www.myroms.org) requires. Defaults to ``"ucla"``.
 
         Returns
         -------
         List[Path]
             A list of Path objects for the filenames that were saved.
         """
+        validate_convention(convention)
+
         # Ensure filepath is a Path object
         filepath = Path(filepath)
 
@@ -674,7 +758,10 @@ class Grid:
         if filepath.suffix == ".nc":
             filepath = filepath.with_suffix("")
 
-        dataset_list = [self.ds.load()]
+        ds = self.ds.load()
+        if convention == "myroms":
+            ds = add_classic_grid_variables(ds)
+        dataset_list = [ds]
         output_filenames = [str(filepath)]
 
         saved_filenames = save_datasets(dataset_list, output_filenames, format=format)
@@ -689,6 +776,8 @@ class Grid:
         theta_b: float | None = None,
         hc: float | None = None,
         N: int | None = None,
+        vtransform: int | None = None,
+        vstretching: int | None = None,
         **kwargs,
     ) -> "Grid":
         """Create a Grid instance from an existing file.
@@ -705,6 +794,12 @@ class Grid:
             Critical depth for vertical coordinate.
         N : int, optional
             Number of vertical levels for vertical coordinate.
+        vtransform : int, optional
+            ROMS vertical transformation equation, given with the other vertical
+            coordinate parameters. Defaults to the file's value, or 2.
+        vstretching : int, optional
+            ROMS vertical stretching function, given with the other vertical
+            coordinate parameters. Defaults to the file's value, or 4.
         verbose: bool, optional
             Indicates whether to print grid generation steps with timing. Defaults to False.
 
@@ -720,6 +815,11 @@ class Grid:
             raise ValueError(
                 "If specifying vertical coordinate parameters, you must provide all of: "
                 "theta_s, theta_b, hc, and N."
+            )
+        if num_provided == 0 and (vtransform is not None or vstretching is not None):
+            raise ValueError(
+                "vtransform and vstretching must be provided together with theta_s, "
+                "theta_b, hc, and N."
             )
 
         # Load the dataset from the file. Grid files are small, so eagerly load
@@ -768,6 +868,25 @@ class Grid:
                 ds = grid.ds.set_coords(var)
                 grid.ds = ds
 
+        if "xl" in ds and "roms_tools_version" not in ds.attrs:
+            logging.warning(
+                "This grid file was not made by ROMS-Tools and uses the classic ROMS grid "
+                "layout. If it is for myroms, pass vtransform and vstretching (defaults 2 "
+                "and 4) with the vertical coordinate parameters and convention='myroms' to "
+                "the forcing classes; ROMS-Tools writes UCLA-ROMS inputs by default."
+            )
+        grid.vtransform = (
+            int(grid.ds.attrs.get("Vtransform", UCLA_VTRANSFORM))
+            if vtransform is None
+            else vtransform
+        )
+        grid.vstretching = (
+            int(grid.ds.attrs.get("Vstretching", UCLA_VSTRETCHING))
+            if vstretching is None
+            else vstretching
+        )
+        _check_vertical_options(grid.vtransform, grid.vstretching)
+
         # Check if vertical coordinates already exist
         if all(var in grid.ds for var in ["Cs_r", "Cs_w"]):
             prior_Cs_r = grid.ds.Cs_r.copy(deep=True)
@@ -814,19 +933,16 @@ class Grid:
         # Case: user did not provide vertical coordinate parameters
         else:
             logging.warning(
-                "Vertical coordinates (Cs_r, Cs_w) not found in grid file and were not provided, using defaults."
-            )
-
-            # Use fallback parameters
-            grid.update_vertical_coordinate(
-                N=100, theta_s=5.0, theta_b=2.0, hc=300.0, verbose=True
+                "The grid file has no vertical coordinate parameters (theta_s, theta_b, hc). "
+                "Provide N, theta_s, theta_b and hc if the vertical coordinate is needed."
             )
 
         # Assign vertical coordinate metadata
-        grid.theta_s = grid.ds.attrs["theta_s"].item()
-        grid.theta_b = grid.ds.attrs["theta_b"].item()
-        grid.hc = grid.ds.attrs["hc"].item()
-        grid.N = len(grid.ds.s_rho)
+        if all(attr in grid.ds.attrs for attr in ["theta_s", "theta_b", "hc"]):
+            grid.theta_s = grid.ds.attrs["theta_s"].item()
+            grid.theta_b = grid.ds.attrs["theta_b"].item()
+            grid.hc = grid.ds.attrs["hc"].item()
+            grid.N = len(grid.ds.s_rho)
 
         # Manually set the remaining attributes by extracting parameters from dataset
         grid.nx = ds.sizes["xi_rho"] - 2
@@ -847,11 +963,6 @@ class Grid:
                 )
                 if match:
                     return float(match.group(1))
-                else:
-                    raise ValueError(
-                        f"Could not extract '{attr_name}' from title attribute. "
-                        f"Expected format: '... {title_key} <value> ...'"
-                    )
             if filename is not None:
                 return default
 
@@ -1404,6 +1515,11 @@ class Grid:
         return new
 
 
+def _check_vertical_options(vtransform, vstretching):
+    if vtransform not in [1, 2] or vstretching not in [1, 2, 3, 4, 5]:
+        raise ValueError("vtransform must be 1 or 2, and vstretching 1 to 5.")
+
+
 def _rotate(coords, rot):
     """Rotate grid counterclockwise relative to surface of Earth by rot degrees."""
     (coords["lon"], coords["lat"]) = _rot_sphere(coords["lon"], coords["lat"], rot)
@@ -1822,4 +1938,74 @@ def _add_lat_lon_at_velocity_points(ds, straddle):
         }
     )
 
+    return ds
+
+
+def add_classic_grid_variables(ds: xr.Dataset) -> xr.Dataset:
+    """Return a copy of the grid dataset with the classic ROMS grid variables.
+
+    These variables of the classic ROMS grid layout (``xl``, ``el``, ``dndx``,
+    ``dmde``, ``mask_psi``, ``lon_psi``, ``lat_psi``) are read by myroms;
+    ROMS-Tools itself never reads them. They are always recomputed from ``pm``,
+    ``pn``, ``mask_rho``, ``lon_rho`` and ``lat_rho``, overwriting existing ones.
+    """
+    pm, pn = ds["pm"].values, ds["pn"].values
+    dx, dy = 1.0 / pm, 1.0 / pn
+
+    dndx = np.zeros_like(pn)
+    dmde = np.zeros_like(pm)
+    dndx[:, 1:-1] = 0.5 * (dy[:, 2:] - dy[:, :-2])
+    dmde[1:-1, :] = 0.5 * (dx[2:, :] - dx[:-2, :])
+
+    def at_psi(field: np.ndarray) -> np.ndarray:
+        return 0.25 * (
+            field[:-1, :-1] + field[1:, :-1] + field[:-1, 1:] + field[1:, 1:]
+        )
+
+    mask = ds["mask_rho"].values
+    lon = ds["lon_rho"].values
+    # avoid the jump at 0 or 180 degrees in the average
+    lon_psi = at_psi(np.unwrap(np.unwrap(lon, period=360), period=360, axis=0)) % 360
+    if (lon < 0).any():
+        lon_psi = np.where(lon_psi > 180, lon_psi - 360, lon_psi)
+
+    psi_dims = ("eta_psi", "xi_psi")
+    rho_dims = ("eta_rho", "xi_rho")
+    ds = ds.assign(
+        xl=dx[dx.shape[0] // 2, 1:-1].sum(),
+        el=dy[1:-1, dy.shape[1] // 2].sum(),
+        dndx=(rho_dims, dndx),
+        dmde=(rho_dims, dmde),
+        mask_psi=(
+            psi_dims,
+            (mask[:-1, :-1] * mask[1:, :-1] * mask[:-1, 1:] * mask[1:, 1:]).astype(
+                mask.dtype
+            ),
+        ),
+        lon_psi=(psi_dims, lon_psi),
+        lat_psi=(psi_dims, at_psi(ds["lat_rho"].values)),
+    )
+    lon_units = ds["lon_rho"].attrs.get("units", "")
+    lat_units = ds["lat_rho"].attrs.get("units", "")
+    attrs = {
+        "xl": {"long_name": "domain length in the XI-direction", "units": "meter"},
+        "el": {"long_name": "domain length in the ETA-direction", "units": "meter"},
+        "dndx": {
+            "long_name": "xi-derivative of inverse metric factor pn",
+            "units": "meter",
+        },
+        "dmde": {
+            "long_name": "eta-derivative of inverse metric factor pm",
+            "units": "meter",
+        },
+        "mask_psi": {
+            "long_name": "mask on psi-points",
+            "flag_values": "0, 1",
+            "flag_meanings": "land water",
+        },
+        "lon_psi": {"long_name": "longitude of psi-points", "units": lon_units},
+        "lat_psi": {"long_name": "latitude of psi-points", "units": lat_units},
+    }
+    for name, var_attrs in attrs.items():
+        ds[name].attrs = var_attrs
     return ds

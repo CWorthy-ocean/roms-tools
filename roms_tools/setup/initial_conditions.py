@@ -11,6 +11,7 @@ import xarray as xr
 from matplotlib.axes import Axes
 
 from roms_tools import Grid
+from roms_tools.constants import Convention, validate_convention
 from roms_tools.datasets.lat_lon_datasets import (
     CESMBGCDataset,
     GLODAPv2BGCDataset,
@@ -71,6 +72,7 @@ from roms_tools.setup.utils import (
     nan_check_batch,
     pop_grid_data,
     preflight_esper_sources,
+    set_myroms_time,
     substitute_nans_by_fillvalue,
     to_dict,
     wet_mask,
@@ -87,6 +89,7 @@ from roms_tools.utils import (
 )
 from roms_tools.vertical_coordinate import (
     compute_depth,
+    get_vertical_coordinate,
 )
 
 #: Which dataset class implements each ``source["name"]``, per forcing type. Single
@@ -223,6 +226,12 @@ class InitialConditionsSource:
         Indicates whether to skip validation checks in the processed data. When set to True,
         the validation process that ensures no NaN values exist at wet points
         in the processed dataset is bypassed. Defaults to False.
+    convention : {"ucla", "myroms"}, optional
+        ROMS version the initial conditions are written for. ``"myroms"`` writes
+        ``ocean_time`` in "seconds since ``model_reference_date``" and the vertical
+        coordinate parameters (``Vtransform``, ``Vstretching``, ``theta_s``, ``theta_b``,
+        ``hc``) as scalar variables, as in myroms (https://www.myroms.org) files. Only
+        ``type="physics"`` is supported. Defaults to ``"ucla"``.
     bgc_interpolation_method : str, optional
         Vertical interpolation method for BGC tracers. One of:
 
@@ -399,6 +408,8 @@ class InitialConditionsSource:
     source."""
     extrap_kwargs: dict | None = None
     """Method-specific options for ``extrap_method``. Applies only to lat/lon sources."""
+    convention: Convention = "ucla"
+    """ROMS version the initial conditions are written for."""
     bottom_fill_blend_m: float = BOTTOM_FILL_BLEND_M
     """Blend length (m) below the source bottom, over which a tracer in a cell deeper than
     the source column goes from the column's own bottom value to the value of the nearest
@@ -496,6 +507,14 @@ class InitialConditionsSource:
 
         # substitute NaNs over land by a fill value to avoid blow-up of ROMS
         ds = self._fill_nans_over_land(ds)
+
+        if self.convention == "myroms":
+            ds = set_myroms_time(ds, "ocean_time", self.model_reference_date)
+            # vertical coordinate parameters, as in myroms files
+            ds["Vtransform"] = self.grid.vtransform
+            ds["Vstretching"] = self.grid.vstretching
+            for name in ["theta_s", "theta_b", "hc"]:
+                ds[name] = self.grid.ds.attrs[name]
 
         self.ds = ds
 
@@ -1031,8 +1050,12 @@ class InitialConditionsSource:
         return processed_fields
 
     def _input_checks(self):
+        get_vertical_coordinate(self.grid.ds)  # fail early if the grid has none
         if self.type not in ("physics", "bgc"):
             raise ValueError(f"`type` must be 'physics' or 'bgc', got {self.type!r}.")
+        validate_convention(self.convention)
+        if self.convention == "myroms" and self.type == "bgc":
+            raise ValueError("convention='myroms' supports type='physics' only.")
 
         # -------------------------------------------------------
         # type / physics_forcing checks
@@ -1309,18 +1332,9 @@ class InitialConditionsSource:
         key = f"{depth_type}_depth_{location}"
 
         if key not in self.ds_depth_coords:
-            # Select the appropriate depth computation parameters
-            if depth_type == "layer":
-                Cs = self.grid.ds["Cs_r"]
-                sigma = self.grid.ds["sigma_r"]
-            elif depth_type == "interface":
-                Cs = self.grid.ds["Cs_w"]
-                sigma = self.grid.ds["sigma_w"]
-            else:
-                raise ValueError(
-                    f"Invalid depth_type: {depth_type}. Choose 'layer' or 'interface'."
-                )
-
+            Cs, sigma, hc, vtransform = get_vertical_coordinate(
+                self.grid.ds, depth_type
+            )
             h = self.grid.ds["h"]
 
             # Interpolate h and zeta to the specified location
@@ -1333,7 +1347,7 @@ class InitialConditionsSource:
                 if isinstance(zeta, xr.DataArray):
                     zeta = interpolate_from_rho_to_v(zeta)
 
-            depth = compute_depth(zeta, h, self.grid.ds.attrs["hc"], Cs, sigma)
+            depth = compute_depth(zeta, h, hc, Cs, sigma, vtransform)
             self.ds_depth_coords[key] = depth
 
     def _write_into_dataset(self, processed_fields, d_meta):
@@ -1664,6 +1678,7 @@ class InitialConditionsSource:
             use_dask=self.use_dask,
             format=format,
             serialize_dask=serialize_dask,
+            convention=self.convention,
             # ESPER's chunks are few, large and uneven, and it prints per chunk --
             # the dask bar is misleading and collides with those prints. Cosmetic
             # only; scheduling is untouched. See save_datasets' `show_progress`.
@@ -1752,6 +1767,8 @@ class InitialConditionsSource:
             raise ValueError(
                 "`bgc` must contain at least one InitialConditionsSource object."
             )
+        if physics.convention == "myroms":
+            raise ValueError("convention='myroms' does not support BGC sources.")
         for i, b in enumerate(bgc_list):
             if b.physics_forcing is not physics:
                 raise ValueError(
@@ -1922,7 +1939,7 @@ class InitialConditions:
     ----------
     grid, ini_time, model_reference_date, allow_flex_time, use_dask, chunks,
     initial_slice_bounds, bypass_validation, prefill, prefill_kwargs,
-    regrid_method, extrap_method, extrap_kwargs, bottom_fill_blend_m
+    regrid_method, extrap_method, extrap_kwargs, bottom_fill_blend_m, convention
         Forwarded to the internal physics :class:`InitialConditionsSource` (and, for
         the fields that apply to a lat/lon bgc source too, to each bgc companion).
         See :class:`InitialConditionsSource` for the full description of each.
@@ -2035,6 +2052,8 @@ class InitialConditions:
     """xESMF destination extrapolation used on the default no-prefill path."""
     extrap_kwargs: dict | None = None
     """Method-specific options for ``extrap_method``."""
+    convention: Convention = "ucla"
+    """ROMS version the initial conditions are written for."""
     bottom_fill_blend_m: float = BOTTOM_FILL_BLEND_M
     """Blend length (m) below the source bottom; see :class:`InitialConditionsSource`."""
     groom: bool = True
@@ -2088,6 +2107,8 @@ class InitialConditions:
         if self.bgc_source is not None:
             bgc_sources = [{"source": self.bgc_source, "use_vars": self.use_vars}]
         bgc_sources = bgc_sources or []
+        if self.convention == "myroms" and bgc_sources:
+            raise ValueError("convention='myroms' does not support BGC sources.")
         if not isinstance(self.groom, bool):
             raise TypeError(f"`groom` must be True or False, got {self.groom!r}.")
         # Fail on bad or contradictory settings before any regrid.
@@ -2271,6 +2292,7 @@ class InitialConditions:
             [str(filepath)],
             use_dask=self.use_dask,
             format=format,
+            convention=self.convention,
             serialize_dask=serialize_dask,
             # self.ds is the merge of physics + every bgc companion, so one ESPER
             # contributor is enough to make the bar misbehave. See `show_progress`.

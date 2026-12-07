@@ -357,6 +357,24 @@ def test_wrapper_yaml_does_not_embed_physics_and_builds_it_once(
         InitialConditions.from_yaml(solo)
 
 
+def test_no_vertical_coordinate_raises_before_loading(
+    example_grid, monkeypatch, use_dask
+):
+    example_grid.ds = example_grid.ds.drop_vars(["Cs_r", "Cs_w"])
+
+    def fail(self, *args, **kwargs):
+        raise AssertionError("source was loaded")
+
+    monkeypatch.setattr(InitialConditionsSource, "_get_data", fail)
+    with pytest.raises(ValueError, match="no vertical coordinate"):
+        InitialConditionsSource(
+            grid=example_grid,
+            ini_time=datetime(2021, 6, 29),
+            source={"name": "GLORYS", "path": "unused.nc"},
+            use_dask=use_dask,
+        )
+
+
 def test_overlapping_bgc_sources_raises(example_grid, use_dask):
     """Two bgc sources supplying the same tracer must raise, not silently pick
     a winner -- the cheapest repro is two "constants" sources with the same
@@ -1959,6 +1977,47 @@ def test_static_bgc_source_glodap_missing_ts_warns_and_uses_fallback(tmp_path, c
 
     got_alk = float(ds["TAlk"].isel(depth=2, latitude=10, longitude=5))
     assert got_alk == pytest.approx(2300.0 * 1025.0 / 1000.0, rel=1e-6)
+
+
+def test_myroms_convention(initial_conditions, use_dask, tmp_path):
+    kwargs = {
+        "grid": initial_conditions.grid,
+        "ini_time": initial_conditions.ini_time,
+        "source": initial_conditions.source,
+        "prefill": "2d_lateral_fill",
+        "regrid_method": "scipy",
+        "use_dask": use_dask,
+    }
+    ic_myroms = InitialConditions(**kwargs, convention="myroms")
+    ds = ic_myroms.ds
+
+    for var_name in initial_conditions.ds.data_vars:
+        np.testing.assert_allclose(ds[var_name], initial_conditions.ds[var_name])
+    assert ds["ocean_time"].attrs["units"] == "seconds since 2000-01-01 00:00:00"
+    assert ds["temp"].attrs["time"] == "ocean_time"
+    assert ds["Vtransform"] == 2 and ds["Vtransform"].dtype.kind == "i"
+    assert ds["Vstretching"] == 4 and ds["Vstretching"].dtype.kind == "i"
+    assert ds["hc"] == 250.0
+
+    ini_paths = [
+        ic_myroms.save(tmp_path / "ini.nc")[0],
+        ic_myroms.physics.save(tmp_path / "ini_physics.nc")[0],
+    ]
+    for ini_path in ini_paths:
+        with xr.open_dataset(ini_path, decode_times=False) as saved:
+            assert "abs_time" not in saved
+
+    filepath = tmp_path / "ic.yaml"
+    ic_myroms.to_yaml(filepath)
+    assert InitialConditions.from_yaml(filepath, use_dask=use_dask) == ic_myroms
+
+    with pytest.raises(ValueError, match="does not support BGC sources"):
+        InitialConditions(
+            **kwargs,
+            convention="myroms",
+            bgc_sources=[{"source": {"name": "constants", "constants": {"NO3": 24.0}}}],
+            bgc_model=BGCMarbl,
+        )
 
 
 def test_glodap_column_without_temperature_and_salinity_builds_with_density(

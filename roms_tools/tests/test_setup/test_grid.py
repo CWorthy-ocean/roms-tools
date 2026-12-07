@@ -21,8 +21,10 @@ from roms_tools.constants import (
     UPPER_BOUND_THETA_S,
 )
 from roms_tools.datasets.download import download_test_data
+from roms_tools.setup.grid import add_classic_grid_variables
 from roms_tools.setup.mask import _close_narrow_channels, add_mask
 from roms_tools.setup.topography import _compute_rfactor
+from roms_tools.vertical_coordinate import compute_depth_coordinates, sigma_stretch
 
 try:
     import xesmf  # type: ignore
@@ -774,6 +776,21 @@ def test_invalid_theta_s_value():
         )
 
 
+@pytest.mark.parametrize("kwargs", [{"vstretching": 6}, {"vtransform": 0}])
+def test_invalid_vtransform_vstretching(kwargs):
+    """Invalid options raise instead of silently falling back to the defaults."""
+    with pytest.raises(ValueError, match="vtransform must be 1 or 2"):
+        Grid(
+            nx=2,
+            ny=2,
+            size_x=500,
+            size_y=1000,
+            center_lon=0,
+            center_lat=55,
+            **kwargs,
+        )
+
+
 def test_invalid_theta_b_value():
     """Test the validation of the theta_b value."""
     with pytest.raises(ValueError):
@@ -1165,10 +1182,10 @@ def test_compatability_with_matlab_grid(tmp_path):
     grid = Grid(filename=fname)
 
     assert not grid.straddle
-    assert grid.theta_s == 5.0
-    assert grid.theta_b == 2.0
-    assert grid.hc == 300.0
-    assert grid.N == 100
+    # no vertical coordinate in the file, and none assumed
+    assert grid.N is None
+    assert grid.theta_s is None
+    assert "Cs_r" not in grid.ds
     assert grid.nx == 24
     assert grid.ny == 24
     assert grid.center_lon == -4.1
@@ -1263,3 +1280,113 @@ def test_from_file_partial_parameters_raises_error(grid, tmp_path):
 
     with pytest.raises(ValueError, match="must provide all of"):
         Grid(filename=path, theta_s=5.0)
+
+
+def test_save_myroms_convention(grid, tmp_path, caplog):
+    path = tmp_path / "myroms_grid.nc"
+    grid.save(path, convention="myroms")
+    ds = xr.open_dataset(path)
+
+    n_eta, n_xi = ds.mask_rho.shape
+    assert ds.xl.dims == ds.el.dims == ()
+    for name in ["mask_psi", "lon_psi", "lat_psi"]:
+        assert ds[name].dims == ("eta_psi", "xi_psi")
+
+    pm, pn = ds.pm.values, ds.pn.values
+    npt.assert_allclose(ds.xl, np.sum(1 / pm[n_eta // 2, 1:-1]))
+    npt.assert_allclose(ds.el, np.sum(1 / pn[1:-1, n_xi // 2]))
+    npt.assert_allclose(ds.dndx.values[1, 1:-1], 0.5 * (1 / pn[1, 2:] - 1 / pn[1, :-2]))
+    npt.assert_allclose(ds.dmde.values[1:-1, 1], 0.5 * (1 / pm[2:, 1] - 1 / pm[:-2, 1]))
+    assert (ds.dndx.values[:, [0, -1]] == 0).all()
+    assert (ds.dmde.values[[0, -1], :] == 0).all()
+
+    m = ds.mask_rho.values
+    npt.assert_array_equal(
+        ds.mask_psi.values, m[:-1, :-1] * m[1:, :-1] * m[:-1, 1:] * m[1:, 1:]
+    )
+
+    lat = ds.lat_rho.values
+    npt.assert_allclose(
+        ds.lat_psi, 0.25 * (lat[:-1, :-1] + lat[1:, :-1] + lat[:-1, 1:] + lat[1:, 1:])
+    )
+
+    assert "xl" not in grid.ds
+    assert "mask_psi" not in grid.ds
+    with pytest.raises(ValueError, match="must be 'ucla' or 'myroms'"):
+        grid.save(tmp_path / "invalid", convention="Myroms")
+
+    with caplog.at_level(logging.WARNING):
+        reloaded = Grid(filename=path)
+    assert "classic ROMS grid layout" not in caplog.text
+    xr.testing.assert_equal(reloaded.ds["h"], grid.ds["h"])
+
+
+def test_save_myroms_convention_straddling_grid(tmp_path):
+    """lon_psi is averaged across the Greenwich meridian without a 360-to-0 jump."""
+    grid = Grid(nx=4, ny=4, size_x=300, size_y=300, center_lon=0, center_lat=50, N=3)
+    assert grid.ds.attrs["straddle"] == "True"
+    path = tmp_path / "straddling_grid.nc"
+    grid.save(path, convention="myroms")
+    lon_psi = xr.open_dataset(path).lon_psi.values
+    assert ((0 <= lon_psi) & (lon_psi <= 360)).all()  # a -0 average wraps to 360
+    assert (lon_psi > 180).any() and (lon_psi < 180).any()
+    assert (
+        np.abs(np.diff(np.where(lon_psi > 180, lon_psi - 360, lon_psi), axis=1)).max()
+        < 5
+    )
+
+
+def test_add_classic_grid_variables_antimeridian():
+    """lon_psi is averaged across the antimeridian of a rotated grid in -180..180."""
+    grid = Grid(
+        nx=15, ny=25, size_x=800, size_y=1200, center_lon=179.9, center_lat=10, rot=-70
+    )
+    lon = grid.ds.lon_rho
+    ds = grid.ds.assign(lon_rho=xr.where(lon > 180, lon - 360, lon))
+    lon_psi = add_classic_grid_variables(ds).lon_psi.values
+    assert ((-180 <= lon_psi) & (lon_psi <= 180)).all()
+    npt.assert_allclose(
+        lon_psi % 360, add_classic_grid_variables(grid.ds).lon_psi.values % 360
+    )
+
+
+def test_myroms_grid(grid, tmp_path, caplog):
+    # UCLA-ROMS Vtransform and Vstretching are not written to YAML
+    assert "vtransform" not in grid.grid_to_dict()
+
+    # Mimic a myroms grid file: no vertical coordinate, xl/el and psi-point
+    # variables, and a descriptive title
+    ds = grid.ds.drop_vars(["Cs_r", "Cs_w", "sigma_r", "sigma_w"])
+    ds.attrs = {"title": "myroms grid"}
+    ds["xl"] = 1.0
+    ds["el"] = 1.0
+    ds["mask_psi"] = 1.0
+    path = tmp_path / "myroms_grid.nc"
+    ds.to_netcdf(path)
+
+    with caplog.at_level(logging.WARNING):
+        myroms_grid = Grid(filename=path)
+    assert "classic ROMS grid layout" in caplog.text
+    assert myroms_grid.N is None
+    with pytest.raises(ValueError, match="no vertical coordinate"):
+        compute_depth_coordinates(myroms_grid.ds)
+    with pytest.raises(ValueError, match="no vertical coordinate"):
+        myroms_grid.plot_vertical_coordinate(eta=0)
+    with pytest.raises(ValueError, match="together with"):
+        Grid(filename=path, vtransform=1)
+
+    params = {"N": 5, "theta_s": 4.5, "theta_b": 0.95, "hc": 1e4}
+    assert Grid(filename=path, **params).vtransform == 2
+
+    myroms_grid = Grid(filename=path, **params, vtransform=1, vstretching=1)
+    # ROMS uses hc = min(hmin, Tcline) with Vtransform 1
+    assert myroms_grid.hc == pytest.approx(float(ds.h.min()))
+    assert myroms_grid.ds.attrs["Vtransform"] == 1
+    npt.assert_allclose(
+        myroms_grid.ds.Cs_r, sigma_stretch(4.5, 0.95, 5, "r", 1)[0], rtol=1e-6
+    )
+    compute_depth_coordinates(myroms_grid.ds)
+
+    # theta_b = 0 is valid with Vstretching 1
+    kwargs = {"size_x": 100, "size_y": 100, "center_lon": -20, "center_lat": 0}
+    assert Grid(nx=1, ny=1, **kwargs, vstretching=1, theta_b=0.0).theta_b == 0.0

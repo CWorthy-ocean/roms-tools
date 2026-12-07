@@ -1,6 +1,7 @@
 import logging
 from collections.abc import Callable
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import xarray as xr
@@ -958,7 +959,7 @@ def map_child_boundaries_onto_parent_grid_indices(
 
                 if update_land_indices and mask_child.sum() > 0:
                     i_eta, i_xi = update_indices_if_on_parent_land(
-                        i_eta, i_xi, grid_location, parent_grid_ds
+                        i_eta, i_xi, grid_location, parent_grid_ds, direction
                     )
 
                 var_name = f"{prefix}_{direction}_{suffix}"
@@ -1006,14 +1007,98 @@ def map_child_boundaries_onto_parent_grid_indices(
     return ds
 
 
+# The interpolation stencils that ucla-roms builds for each child boundary point in
+# `init_extract_data` (src/extract_data.F90), as (parent mask, xi offset, eta offset).
+# An offset takes the point's absolute parent index (x, y), as stored in the nesting
+# file, to the stencil's fractional index into that mask's array. ucla-roms shifts
+# (x, y) by (+0.5, +0.5) to reach rho-points, then by (+0.5, 0) to reach u-points and
+# by (0, +0.5) to reach v-points. Index 0 of mask_u along xi_u is ucla-roms' umask
+# index 1, and index 0 of mask_v along eta_v is its vmask index 1, which takes 1 off
+# the u-point xi offset and the v-point eta offset.
+# - coef (every object): rho-points, for scalars, and for the angle and the vertical
+#   remap thickness of u- and v-objects
+# - coef_w (u-objects): rho-points west of the u-point, for the u remap thickness
+# - coef_s (v-objects): rho-points south of the v-point, for the v remap thickness
+# - cfu, cfv (u- and v-objects): u- and v-points, for both velocity components
+class _Stencil(NamedTuple):
+    mask: str
+    xi_offset: float
+    eta_offset: float
+
+
+_COEF = _Stencil("mask_rho", xi_offset=0.5, eta_offset=0.5)
+_COEF_W = _Stencil("mask_rho", xi_offset=-0.5, eta_offset=0.5)
+_COEF_S = _Stencil("mask_rho", xi_offset=0.5, eta_offset=-0.5)
+_CFU = _Stencil("mask_u", xi_offset=0.0, eta_offset=0.5)
+_CFV = _Stencil("mask_v", xi_offset=0.5, eta_offset=0.0)
+_UCLA_ROMS_EXTRACTION_STENCILS = {
+    "rho": (_COEF,),
+    "u": (_COEF, _COEF_W, _CFU, _CFV),
+    "v": (_COEF, _COEF_S, _CFU, _CFV),
+}
+
+
+def _stencil_weight_sum(
+    mask: np.ndarray, i_eta: np.ndarray, i_xi: np.ndarray
+) -> np.ndarray:
+    """Sum the mask-weighted bilinear weights of a stencil, as ucla-roms does.
+
+    Mirrors `compute_coef` in ucla-roms (src/extract_data.F90), which multiplies the
+    bilinear weight of each of the four cells around a fractional index by the cell's
+    mask value and then divides by the sum. A zero sum is where ucla-roms divides by
+    zero and writes NaN. A wet cell with zero weight adds nothing, and cells outside
+    `mask` count as land.
+
+    Parameters
+    ----------
+    mask : np.ndarray
+        2-D mask, 1 over water and 0 over land, indexed [eta, xi].
+    i_eta : np.ndarray
+        Fractional eta indices into `mask`.
+    i_xi : np.ndarray
+        Fractional xi indices into `mask`, the same shape as `i_eta`.
+
+    Returns
+    -------
+    np.ndarray
+        The sum of the weighted mask values at each point.
+    """
+    n_eta, n_xi = mask.shape
+    eta_lower = np.floor(i_eta).astype(int)
+    xi_lower = np.floor(i_xi).astype(int)
+    eta_weights = (1 - (i_eta - eta_lower), i_eta - eta_lower)
+    xi_weights = (1 - (i_xi - xi_lower), i_xi - xi_lower)
+
+    # A stencil can reach one cell past the parent grid: coef_w at the parent's
+    # western edge reaches rho index -1. ucla-roms reads its halo there, which holds
+    # no parent data, so such cells count as land here, rather than wrapping around
+    # to the opposite edge as plain indexing would.
+    weight_sum = np.zeros(np.shape(i_eta))
+    for d_eta, eta_weight in enumerate(eta_weights):
+        eta = eta_lower + d_eta
+        for d_xi, xi_weight in enumerate(xi_weights):
+            xi = xi_lower + d_xi
+            inside = (eta >= 0) & (eta < n_eta) & (xi >= 0) & (xi < n_xi)
+            cell = mask[np.clip(eta, 0, n_eta - 1), np.clip(xi, 0, n_xi - 1)]
+            weight_sum += eta_weight * xi_weight * np.where(inside, cell, 0)
+    return weight_sum
+
+
 def update_indices_if_on_parent_land(
     i_eta: xr.DataArray,
     i_xi: xr.DataArray,
     grid_location: str,
     parent_grid_ds: xr.Dataset,
+    direction: str,
 ) -> tuple[xr.DataArray, xr.DataArray]:
-    """Finds points that are in the parent land mask but not land masked in the child
-    and replaces parent indices with nearest neighbor wet points.
+    """Move child boundary points whose ucla-roms stencils are all parent land.
+
+    ucla-roms interpolates parent fields onto each child boundary point with the
+    stencils it builds in `init_extract_data`: a rho-point stencil for every point,
+    and for u- and v-points also a second rho-point stencil for the vertical remap
+    and the u- and v-point stencils. Where any of these stencils holds no wet parent
+    cell with nonzero weight, ucla-roms writes NaN into the child boundary file. Such
+    points take the parent indices of the nearest valid point on the same boundary.
 
     Parameters
     ----------
@@ -1021,12 +1106,13 @@ def update_indices_if_on_parent_land(
         Interpolated i_eta-indices for the child grid.
     i_xi : xarray.DataArray
         Interpolated i_xi-indices for the child grid.
-    mask: xarray.DataArray
-        Mask for the child longitudes and latitudes under consideration.
     grid_location : str
         Location type ('rho', 'u', 'v').
     parent_grid_ds : xarray.Dataset
         Grid information of parent grid.
+    direction : str
+        Boundary identifier (``"south"``, ``"north"``, ``"east"``, ``"west"``),
+        used in the error message.
 
     Returns
     -------
@@ -1034,63 +1120,35 @@ def update_indices_if_on_parent_land(
         Updated i_eta-indices for the child grid.
     i_xi : xarray.DataArray
         Updated i_xi-indices for the child grid.
+
+    Raises
+    ------
+    ValueError
+        If no point on the boundary has a wet parent cell in every stencil.
     """
-    if grid_location == "rho":
-        i_eta_rho = i_eta + 0.5
-        i_xi_rho = i_xi + 0.5
-        mask_rho = parent_grid_ds.mask_rho
-        summed_mask = np.zeros_like(i_eta_rho)
+    valid_points = np.ones(i_eta.shape, dtype=bool)
+    for stencil in _UCLA_ROMS_EXTRACTION_STENCILS[grid_location]:
+        weight_sum = _stencil_weight_sum(
+            parent_grid_ds[stencil.mask].values,
+            i_eta.values + stencil.eta_offset,
+            i_xi.values + stencil.xi_offset,
+        )
+        valid_points &= weight_sum > 0
 
-        for i in range(len(i_eta_rho)):
-            i_eta_lower = int(np.floor(i_eta_rho[i]))
-            i_xi_lower = int(np.floor(i_xi_rho[i]))
-            mask = mask_rho.isel(
-                eta_rho=slice(i_eta_lower, i_eta_lower + 2),
-                xi_rho=slice(i_xi_lower, i_xi_lower + 2),
-            )
-            summed_mask[i] = np.sum(mask)
+    if not valid_points.any():
+        raise ValueError(
+            f"Every {grid_location}-point on the {direction}ern boundary of the child "
+            "grid maps onto parent land, so ucla-roms would have no wet parent cell "
+            "to interpolate from. Move the child grid so this boundary lies over "
+            "parent ocean."
+        )
 
-    elif grid_location in ["u", "v"]:
-        i_eta_u = i_eta + 0.5
-        i_xi_u = i_xi
-
-        mask_u = parent_grid_ds.mask_u
-        summed_mask_u = np.zeros_like(i_eta_u)
-
-        for i in range(len(i_eta_u)):
-            i_eta_lower = int(np.floor(i_eta_u[i]))
-            i_xi_lower = int(np.floor(i_xi_u[i]))
-            mask = mask_u.isel(
-                eta_rho=slice(i_eta_lower, i_eta_lower + 2),
-                xi_u=slice(i_xi_lower, i_xi_lower + 2),
-            )
-            summed_mask_u[i] = np.sum(mask)
-
-        i_eta_v = i_eta
-        i_xi_v = i_xi + 0.5
-
-        mask_v = parent_grid_ds.mask_v
-        summed_mask_v = np.zeros_like(i_xi_v)
-
-        for i in range(len(i_eta_v)):
-            i_eta_lower = int(np.floor(i_eta_v[i]))
-            i_xi_lower = int(np.floor(i_xi_v[i]))
-            mask = mask_v.isel(
-                eta_v=slice(i_eta_lower, i_eta_lower + 2),
-                xi_rho=slice(i_xi_lower, i_xi_lower + 2),
-            )
-            summed_mask_v[i] = np.sum(mask)
-
-        summed_mask = summed_mask_u * summed_mask_v
-
-    # Filter out points where summed_mask is 0
-    valid_points = summed_mask != 0
-    x_mod = np.arange(len(summed_mask))[valid_points]
+    x_mod = np.arange(len(valid_points))[valid_points]
     i_eta_mod = i_eta[valid_points]
     i_xi_mod = i_xi[valid_points]
 
-    # Handle indices where summed_mask is 0
-    indx = np.where(summed_mask == 0)[0]
+    # Move the invalid points to the indices of the nearest valid point
+    indx = np.where(~valid_points)[0]
     if len(indx) > 0:
         i_eta_interp = interp1d(
             x_mod, i_eta_mod, kind="nearest", fill_value="extrapolate"

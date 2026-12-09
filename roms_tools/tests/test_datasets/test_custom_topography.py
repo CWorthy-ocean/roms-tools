@@ -1,0 +1,326 @@
+import logging
+
+import numpy as np
+import pandas as pd
+import pytest
+import xarray as xr
+
+from roms_tools.datasets.custom_topography import (
+    Z_MAX,
+    Z_MIN,
+    CustomTopographyDataset,
+    ScatteredTopography,
+    load_custom_topography,
+)
+
+
+def _write(tmp_path, df, name="topo.csv"):
+    path = tmp_path / name
+    df.to_csv(path, index=False)
+    return path
+
+
+def _grid_df(lats, lons, shuffle=False):
+    lon2d, lat2d = np.meshgrid(lons, lats)
+    df = pd.DataFrame(
+        {
+            "lat": lat2d.ravel(),
+            "lon": lon2d.ravel(),
+            "z": -100.0 - lat2d.ravel() - 2 * lon2d.ravel() % 7,
+        }
+    )
+    if shuffle:
+        df = df.sample(frac=1.0, random_state=0).reset_index(drop=True)
+    return df
+
+
+def test_missing_column(tmp_path):
+    path = _write(tmp_path, pd.DataFrame({"lat": [0.0], "lon": [0.0]}))
+    with pytest.raises(ValueError, match="exactly"):
+        load_custom_topography(path)
+
+
+def test_extra_column(tmp_path):
+    df = pd.DataFrame({"lat": [0.0], "lon": [0.0], "z": [-1.0], "extra": [1]})
+    with pytest.raises(ValueError, match="exactly"):
+        load_custom_topography(_write(tmp_path, df))
+
+
+def test_non_numeric(tmp_path):
+    df = pd.DataFrame({"lat": [0.0, 1.0], "lon": [0.0, 1.0], "z": [-1.0, "deep"]})
+    with pytest.raises(ValueError, match="'z' has 1 values"):
+        load_custom_topography(_write(tmp_path, df))
+
+
+def test_nan_blank(tmp_path):
+    df = pd.DataFrame({"lat": [0.0, np.nan], "lon": [0.0, 1.0], "z": [-1.0, -2.0]})
+    with pytest.raises(ValueError, match="'lat' has 1 values"):
+        load_custom_topography(_write(tmp_path, df))
+
+
+def test_lat_out_of_range(tmp_path):
+    df = pd.DataFrame({"lat": [0.0, 91.0], "lon": [0.0, 1.0], "z": [-1.0, -2.0]})
+    with pytest.raises(ValueError, match="'lat' must be within"):
+        load_custom_topography(_write(tmp_path, df))
+
+
+def test_lon_out_of_range(tmp_path):
+    df = pd.DataFrame({"lat": [0.0, 1.0], "lon": [0.0, 361.0], "z": [-1.0, -2.0]})
+    with pytest.raises(ValueError, match="entirely in"):
+        load_custom_topography(_write(tmp_path, df))
+
+
+def test_lon_mixed_conventions(tmp_path):
+    df = pd.DataFrame({"lat": [0.0, 1.0], "lon": [-10.0, 350.0], "z": [-1.0, -2.0]})
+    with pytest.raises(ValueError, match="not a mix"):
+        load_custom_topography(_write(tmp_path, df))
+
+
+def test_z_no_negatives(tmp_path):
+    df = pd.DataFrame({"lat": [0.0, 1.0], "lon": [0.0, 1.0], "z": [10.0, 2.0]})
+    with pytest.raises(ValueError, match="no negative values"):
+        load_custom_topography(_write(tmp_path, df))
+
+
+def test_z_below_min(tmp_path):
+    df = pd.DataFrame({"lat": [0.0, 1.0], "lon": [0.0, 1.0], "z": [Z_MIN - 1, 2.0]})
+    with pytest.raises(ValueError, match="must be within"):
+        load_custom_topography(_write(tmp_path, df))
+
+
+def test_z_above_max(tmp_path):
+    df = pd.DataFrame({"lat": [0.0, 1.0], "lon": [0.0, 1.0], "z": [-1.0, Z_MAX + 1]})
+    with pytest.raises(ValueError, match="must be within"):
+        load_custom_topography(_write(tmp_path, df))
+
+
+def test_duplicate_pairs(tmp_path):
+    df = pd.DataFrame(
+        {"lat": [0.0, 0.0, 1.0], "lon": [0.0, 0.0, 1.0], "z": [-1.0, -2.0, -3.0]}
+    )
+    with pytest.raises(ValueError, match="1 duplicate"):
+        load_custom_topography(_write(tmp_path, df))
+
+
+def test_list_path(tmp_path):
+    path = _write(tmp_path, _grid_df([0.0, 1.0], [0.0, 1.0]))
+    with pytest.raises(ValueError, match="single file"):
+        load_custom_topography([path])
+
+
+def test_gridded_shuffled(tmp_path):
+    lats = np.array([10.0, 11.0, 12.5])
+    lons = np.array([-5.0, -4.0, -3.0, -1.0])
+    df = _grid_df(lats, lons, shuffle=True)
+    data = load_custom_topography(_write(tmp_path, df))
+    assert isinstance(data, CustomTopographyDataset)
+    ds = data.ds
+    np.testing.assert_array_equal(ds["lat"], lats)
+    np.testing.assert_array_equal(ds["lon"], lons)
+    row = df.iloc[3]
+    assert (
+        ds["z"].sel(lat=row["lat"], lon=row["lon"], method="nearest").item() == row["z"]
+    )
+    expected = _grid_df(lats, lons)["z"].to_numpy().reshape(3, 4)
+    np.testing.assert_array_equal(ds["z"].values, expected)
+
+
+def test_scattered_warns(tmp_path, caplog):
+    df = _grid_df([0.0, 1.0, 2.0], [0.0, 1.0, 2.0]).iloc[:-1]
+    with caplog.at_level(logging.WARNING):
+        data = load_custom_topography(_write(tmp_path, df))
+    assert isinstance(data, ScatteredTopography)
+    assert data.lat.size == 8
+    assert data.z.dtype == np.float64
+    assert "do not form a complete regular lat/lon grid" in caplog.text
+
+
+def test_seam_switch_360_to_180(tmp_path):
+    df = _grid_df([0.0, 1.0], [350.0, 355.0, 5.0, 10.0])
+    data = load_custom_topography(_write(tmp_path, df))
+    np.testing.assert_array_equal(data.ds["lon"], [-10.0, -5.0, 5.0, 10.0])
+
+
+def test_seam_switch_180_to_360(tmp_path):
+    df = _grid_df([0.0, 1.0], [170.0, 175.0, -175.0, -170.0])
+    data = load_custom_topography(_write(tmp_path, df))
+    np.testing.assert_array_equal(data.ds["lon"], [170.0, 175.0, 185.0, 190.0])
+
+
+def test_global_unchanged(tmp_path):
+    lons = np.arange(0.0, 360.0, 30.0)
+    data = load_custom_topography(_write(tmp_path, _grid_df([0.0, 1.0], lons)))
+    np.testing.assert_array_equal(data.ds["lon"], lons)
+
+
+def test_single_latitude_rejected(tmp_path):
+    df = pd.DataFrame({"lat": [60.0] * 5, "lon": np.arange(5.0), "z": [-10.0] * 5})
+    with pytest.raises(ValueError, match="at least 2 of each"):
+        load_custom_topography(_write(tmp_path, df))
+
+
+def test_bom_and_trailing_delimiters(tmp_path):
+    df = _grid_df(np.arange(60.0, 63.0), np.arange(-20.0, -17.0))
+    lines = ["lat,lon,z"] + [f"{r.lat},{r.lon},{r.z}," for r in df.itertuples()]
+    path = tmp_path / "excel.csv"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+    data = load_custom_topography(path)
+    assert isinstance(data, CustomTopographyDataset)
+    assert data.ds["z"].shape == (3, 3)
+
+
+# --- NetCDF input ---
+
+
+def _write_nc(tmp_path, ds, name="topo.nc"):
+    path = tmp_path / name
+    ds.to_netcdf(path)
+    return path
+
+
+def _gridded_nc(tmp_path, lats, lons, name="topo.nc"):
+    z = _grid_df(lats, lons)["z"].to_numpy().reshape(len(lats), len(lons))
+    ds = xr.Dataset({"z": (("lat", "lon"), z)}, coords={"lat": lats, "lon": lons})
+    return _write_nc(tmp_path, ds, name)
+
+
+LATS = np.array([10.0, 11.0, 12.5])
+LONS = np.array([-5.0, -4.0, -3.0, -1.0])
+
+
+def test_netcdf_gridded_matches_csv(tmp_path):
+    from_nc = load_custom_topography(_gridded_nc(tmp_path, LATS, LONS))
+    from_csv = load_custom_topography(_write(tmp_path, _grid_df(LATS, LONS)))
+    assert isinstance(from_nc, CustomTopographyDataset)
+    xr.testing.assert_equal(from_nc.ds, from_csv.ds)
+
+
+def test_netcdf_descending_lat_and_transposed(tmp_path):
+    z = _grid_df(LATS, LONS)["z"].to_numpy().reshape(3, 4)
+    ds = xr.Dataset(
+        {"z": (("lon", "lat"), z[::-1].T)},
+        coords={"lat": LATS[::-1], "lon": LONS},
+    )
+    data = load_custom_topography(_write_nc(tmp_path, ds))
+    expected = load_custom_topography(_write(tmp_path, _grid_df(LATS, LONS)))
+    assert isinstance(data, CustomTopographyDataset)
+    xr.testing.assert_equal(data.ds, expected.ds)
+
+
+def test_netcdf_2d_lat_lon_is_gridded(tmp_path):
+    lon2d, lat2d = np.meshgrid(LONS, LATS)
+    z = _grid_df(LATS, LONS)["z"].to_numpy().reshape(3, 4)
+    ds = xr.Dataset(
+        {
+            "z": (("y", "x"), z),
+            "lat": (("y", "x"), lat2d),
+            "lon": (("y", "x"), lon2d),
+        }
+    )
+    data = load_custom_topography(_write_nc(tmp_path, ds))
+    expected = load_custom_topography(_write(tmp_path, _grid_df(LATS, LONS)))
+    assert isinstance(data, CustomTopographyDataset)
+    xr.testing.assert_equal(data.ds, expected.ds)
+
+
+def test_netcdf_points_scattered_warns(tmp_path, caplog):
+    df = _grid_df([0.0, 1.0, 2.0], [0.0, 1.0, 2.0]).iloc[:-1]
+    ds = xr.Dataset(
+        {"z": ("point", df["z"].to_numpy())},
+        coords={
+            "lat": ("point", df["lat"].to_numpy()),
+            "lon": ("point", df["lon"].to_numpy()),
+        },
+    )
+    with caplog.at_level(logging.WARNING):
+        data = load_custom_topography(_write_nc(tmp_path, ds))
+    assert isinstance(data, ScatteredTopography)
+    assert data.z.size == 8
+    assert "do not form a complete regular lat/lon grid" in caplog.text
+
+
+def test_netcdf_extra_variables_ignored(tmp_path):
+    z = _grid_df(LATS, LONS)["z"].to_numpy().reshape(3, 4)
+    ds = xr.Dataset(
+        {
+            "z": (("lat", "lon"), z),
+            "crs": ((), 0, {"grid_mapping_name": "latitude_longitude"}),
+            "other": (("lat", "lon"), np.full((3, 4), np.nan)),
+        },
+        coords={"lat": LATS, "lon": LONS},
+    )
+    data = load_custom_topography(_write_nc(tmp_path, ds))
+    assert isinstance(data, CustomTopographyDataset)
+    assert data.ds["z"].shape == (3, 4)
+
+
+def test_netcdf_missing_variable(tmp_path):
+    ds = xr.Dataset(
+        {"depth": (("lat", "lon"), np.full((2, 2), -1.0))},
+        coords={"lat": [0.0, 1.0], "lon": [0.0, 1.0]},
+    )
+    with pytest.raises(ValueError, match="has no variable"):
+        load_custom_topography(_write_nc(tmp_path, ds))
+
+
+def test_netcdf_extra_dimension(tmp_path):
+    ds = xr.Dataset(
+        {"z": (("time", "lat", "lon"), np.full((2, 2, 2), -1.0))},
+        coords={"time": [0, 1], "lat": [0.0, 1.0], "lon": [0.0, 1.0]},
+    )
+    with pytest.raises(ValueError, match="must have exactly the dimensions"):
+        load_custom_topography(_write_nc(tmp_path, ds))
+
+
+def test_netcdf_non_numeric(tmp_path):
+    ds = xr.Dataset(
+        {"z": (("lat", "lon"), np.array([["a", "b"], ["c", "d"]]))},
+        coords={"lat": [0.0, 1.0], "lon": [0.0, 1.0]},
+    )
+    with pytest.raises(ValueError, match="must be numeric"):
+        load_custom_topography(_write_nc(tmp_path, ds))
+
+
+@pytest.mark.parametrize("fill_value", [True, False])
+def test_netcdf_nan_in_z(tmp_path, fill_value):
+    z = np.full((2, 2), -5.0)
+    z[0, 1] = np.nan
+    ds = xr.Dataset(
+        {"z": (("lat", "lon"), z)}, coords={"lat": [0.0, 1.0], "lon": [0.0, 1.0]}
+    )
+    encoding = {"z": {"_FillValue": -9999.0}} if fill_value else None
+    path = tmp_path / "nan.nc"
+    ds.to_netcdf(path, encoding=encoding)
+    with pytest.raises(ValueError, match="'z' has 1 values"):
+        load_custom_topography(path)
+
+
+def test_netcdf_lon_mixed_conventions(tmp_path):
+    ds = xr.Dataset(
+        {"z": (("lat", "lon"), np.full((2, 2), -5.0))},
+        coords={"lat": [0.0, 1.0], "lon": [-10.0, 350.0]},
+    )
+    with pytest.raises(ValueError, match="not a mix"):
+        load_custom_topography(_write_nc(tmp_path, ds))
+
+
+def test_unsupported_extension(tmp_path):
+    path = tmp_path / "topo.txt"
+    _grid_df([0.0, 1.0], [0.0, 1.0]).to_csv(path, index=False)
+    with pytest.raises(ValueError, match="has extension '.txt'"):
+        load_custom_topography(path)
+
+
+def test_uppercase_extensions(tmp_path):
+    csv = _write(tmp_path, _grid_df(LATS, LONS), "TOPO.CSV")
+    nc = _gridded_nc(tmp_path, LATS, LONS, "TOPO.NC")
+    for path in (csv, nc):
+        assert isinstance(load_custom_topography(path), CustomTopographyDataset)
+
+
+@pytest.mark.parametrize("content", ["", "lat,lon,z\n"])
+def test_empty_csv(tmp_path, content):
+    path = tmp_path / "empty.csv"
+    path.write_text(content)
+    with pytest.raises(ValueError, match="is empty|contains no data points"):
+        load_custom_topography(path)

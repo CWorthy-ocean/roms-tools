@@ -6,7 +6,14 @@ from itertools import count
 import gcm_filters
 import numpy as np
 import xarray as xr
+from scipy.interpolate import LinearNDInterpolator
+from scipy.spatial import QhullError
 
+from roms_tools.constants import R_EARTH
+from roms_tools.datasets.custom_topography import (
+    ScatteredTopography,
+    load_custom_topography,
+)
 from roms_tools.datasets.lat_lon_datasets import (
     EMODDataset,
     ETOPO5Dataset,
@@ -14,7 +21,11 @@ from roms_tools.datasets.lat_lon_datasets import (
     SRTM15Dataset,
 )
 from roms_tools.regrid import LateralRegridToROMS
-from roms_tools.setup.utils import handle_boundaries
+from roms_tools.setup.utils import (
+    build_kdtree_from_latlon,
+    handle_boundaries,
+    latlon_to_xyz,
+)
 
 
 def add_topography(
@@ -65,14 +76,20 @@ def add_topography(
             f"Reading the topography data: {time.time() - start_time:.3f} seconds"
         )
 
+    area = 1 / ds["pm"] / ds["pn"]
+
     # interpolate topography onto desired grid
-    hraw = _make_raw_topography(data, target_coords, verbose=verbose)
+    if isinstance(data, ScatteredTopography):
+        hraw = _make_raw_topography_from_points(
+            data, target_coords, grid_spacing=np.sqrt(area), verbose=verbose
+        )
+    else:
+        hraw = _make_raw_topography(data, target_coords, verbose=verbose)
     nan_check(hraw)
 
     # smooth topography domain-wide with Gaussian kernel to avoid grid scale instabilities
     if verbose:
         start_time = time.time()
-    area = 1 / ds["pm"] / ds["pn"]
     hraw = _smooth_topography_globally(hraw, smooth_factor, area)
     if verbose:
         logging.info(
@@ -109,7 +126,7 @@ def _get_topography_data(source):
     Returns
     -------
     data : object
-        The loaded topography dataset (ETOPO5 or SRTM15).
+        The loaded topography dataset, or scattered points for a custom source.
     """
     kwargs = {"use_dask": False}
 
@@ -126,9 +143,11 @@ def _get_topography_data(source):
     elif source["name"] == "ETOPO2022":
         kwargs["filename"] = source["path"]
         data = ETOPO2022Dataset(**kwargs)
+    elif source["name"] == "custom":
+        data = load_custom_topography(source["path"])
     else:
         raise ValueError(
-            'Only "ETOPO5", "SRTM15", "EMOD", and "ETOPO2022" are valid options for topography_source["name"].'
+            'Only "ETOPO5", "SRTM15", "EMOD", "ETOPO2022", and "custom" are valid options for topography_source["name"].'
         )
 
     return data
@@ -175,6 +194,107 @@ def _make_raw_topography(
     hraw = -hraw
 
     return hraw
+
+
+def _make_raw_topography_from_points(
+    data: ScatteredTopography,
+    target_coords,
+    grid_spacing: xr.DataArray,
+    verbose: bool = False,
+) -> xr.DataArray:
+    """Interpolate scattered topography points onto the target rho-points.
+
+    Parameters
+    ----------
+    data : ScatteredTopography
+        Topography points (lat, lon in degrees; z elevation in meters).
+    target_coords : dict
+        Target coordinates; ``target_coords["lat"]`` and ``target_coords["lon"]`` are
+        2-D arrays on (eta_rho, xi_rho).
+    grid_spacing : xr.DataArray
+        Local grid spacing in meters on (eta_rho, xi_rho), used to flag grid points
+        that are far from any data point.
+    verbose : bool, optional
+        If True, logs timing information. Defaults to False.
+
+    Returns
+    -------
+    xr.DataArray
+        The interpolated topography with the sign flipped (bathymetry positive).
+        Target points outside the convex hull of the data are NaN.
+
+    Raises
+    ------
+    ValueError
+        If fewer than three data points lie near the grid domain.
+    """
+    tlat = target_coords["lat"]
+    tlon = target_coords["lon"]
+
+    if verbose:
+        start_time = time.time()
+    tree = build_kdtree_from_latlon(data.lat, data.lon)
+    chord, _ = tree.query(
+        latlon_to_xyz(tlat.values.ravel(), tlon.values.ravel()), workers=-1
+    )
+    nn_dist = tlat.copy(data=(2 * R_EARTH * np.arcsin(chord / 2)).reshape(tlat.shape))
+    if verbose:
+        logging.info(
+            f"Nearest-data distances for the topography: {time.time() - start_time:.3f} seconds"
+        )
+
+    n_far = int((nn_dist > grid_spacing).sum())
+    if n_far > 0:
+        logging.warning(
+            f"{n_far} grid points ({100 * n_far / nn_dist.size:.1f}%) are farther "
+            "from the nearest topography data point than the local grid spacing "
+            f"(maximum distance {float(nn_dist.max()) / 1000:.1f} km). Topography "
+            "there is linearly interpolated between distant points and may be "
+            "inaccurate; consider denser data."
+        )
+
+    # Align target longitudes with the data's longitude range
+    ref = (data.lon.min() + data.lon.max()) / 2
+    tlon_aligned = (tlon.values - ref + 180) % 360 - 180 + ref
+
+    # Crop the data to the target bounding box plus a margin
+    meters_to_deg = 360 / (2 * np.pi * R_EARTH)
+    margin_lat = (3 * float(nn_dist.max()) + float(grid_spacing.max())) * meters_to_deg
+    max_abs_lat = min(np.abs(tlat.values).max() + margin_lat, 90.0)
+    margin_lon = margin_lat / max(np.cos(np.radians(max_abs_lat)), 0.01)
+    keep = (
+        (data.lat >= tlat.values.min() - margin_lat)
+        & (data.lat <= tlat.values.max() + margin_lat)
+        & (data.lon >= tlon_aligned.min() - margin_lon)
+        & (data.lon <= tlon_aligned.max() + margin_lon)
+    )
+    if keep.sum() < 3:
+        raise ValueError(
+            "The custom topography data does not cover the grid domain: fewer than 3 "
+            "data points lie near it."
+        )
+
+    if verbose:
+        start_time = time.time()
+    # Linear rather than spline interpolation avoids overshoot in sparse gaps; the
+    # domain-wide and local smoothing that follow remove the resulting faceting.
+    try:
+        interp = LinearNDInterpolator(
+            np.column_stack([data.lon[keep], data.lat[keep]]), data.z[keep]
+        )
+    except QhullError as e:
+        raise ValueError(
+            "The custom topography points near the grid domain do not span an "
+            "area (they lie on a line or coincide), so they cannot be interpolated."
+        ) from e
+    hraw = tlat.copy(data=interp(tlon_aligned, tlat.values))
+    if verbose:
+        logging.info(
+            f"Triangulating and interpolating the topography: {time.time() - start_time:.3f} seconds"
+        )
+
+    # flip sign so that bathymetry is positive
+    return -hraw
 
 
 def _smooth_topography_globally(hraw, factor, area) -> xr.DataArray:

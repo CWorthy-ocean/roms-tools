@@ -79,7 +79,13 @@ class Grid:
     topography_source : Dict[str, Union[str, Path]], optional
         Dictionary specifying the source of the topography data:
 
-        - "name" (str): The name of the topography data source (e.g., "SRTM15").
+        - "name" (str): The name of the topography data source (e.g., "SRTM15", "custom").
+          - "custom": ``path`` is your own CSV file (``.csv``, header row naming ``lat``,
+            ``lon``, ``z``) or NetCDF file (``.nc``, variables ``lat``, ``lon``, ``z``).
+            ``z`` is elevation, negative below sea level; ``lon`` must be entirely in [-180, 180]
+            or entirely in [0, 360]. A complete regular grid (each lat/lon pair once) is
+            processed like the named sources; other point sets are interpolated linearly as
+            scattered points (slower, and warns where the points are sparse).
         - "path" (Union[str, Path, List[Union[str, Path]]]): The path to the raw data file. Can be a string or a Path object.
 
         The default is "ETOPO5", which does not require a path.
@@ -347,7 +353,13 @@ class Grid:
         topography_source : dict, optional
             Dictionary specifying the topography data source with keys:
 
-            - ``"name"`` (str): Name of the topography dataset (e.g. ``"SRTM15"``)
+            - ``"name"`` (str): Name of the topography dataset (e.g. ``"SRTM15"``, ``"custom"``)
+              - ``"custom"`` takes your own CSV file (header row naming ``lat``, ``lon``,
+                ``z``) or NetCDF file (variables ``lat``, ``lon``, ``z``); ``z`` is
+                elevation, negative below sea level; ``lon`` entirely in [-180, 180] or
+                entirely in [0, 360]. A complete regular grid is processed like the named
+                sources; other point sets are interpolated linearly as scattered points
+                (slower, and warns where the points are sparse).
             - ``"path"`` (str or pathlib.Path): Path to the raw data file
 
             If not provided, `topography_source` will remain unchanged (i.e., the existing value will not be overwritten).

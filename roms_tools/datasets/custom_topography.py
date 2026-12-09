@@ -1,0 +1,273 @@
+import logging
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import ClassVar
+
+import numpy as np
+import pandas as pd
+import xarray as xr
+
+from roms_tools.datasets.lat_lon_datasets import (
+    _DEFAULT_LAT_LON_LATERAL_CHUNK,
+    LatLonDataset,
+)
+from roms_tools.utils import wrap_longitudes
+
+CUSTOM_TOPOGRAPHY_VARIABLES = ("lat", "lon", "z")
+CSV_SUFFIXES = (".csv",)
+NETCDF_SUFFIXES = (".nc", ".nc4", ".netcdf")
+
+# Plausible elevation range in meters (Challenger Deep ~ -10,935 m, Everest ~ 8,849 m)
+Z_MIN = -11100.0
+Z_MAX = 9000.0
+
+
+@dataclass(kw_only=True)
+class CustomTopographyDataset(LatLonDataset):
+    """Topography from a user file whose points form a complete regular lat/lon grid.
+
+    The data is not read from a file by this class; it is handed over through
+    ``ds_loader_fn`` by :func:`load_custom_topography`.
+    """
+
+    _default_lateral_dask_chunk: ClassVar[int] = _DEFAULT_LAT_LON_LATERAL_CHUNK
+
+    var_names: dict[str, str] = field(default_factory=lambda: {"topo": "z"})
+    dim_names: dict[str, str] = field(
+        default_factory=lambda: {"longitude": "lon", "latitude": "lat"}
+    )
+    needs_lateral_fill: bool = False
+
+
+@dataclass(frozen=True)
+class ScatteredTopography:
+    """Topography points from a user file that do not form a regular lat/lon grid.
+
+    Attributes
+    ----------
+    lat, lon : np.ndarray
+        1-D float64 latitudes and longitudes in degrees.
+    z : np.ndarray
+        1-D float64 elevation in meters (negative below sea level).
+    """
+
+    lat: np.ndarray
+    lon: np.ndarray
+    z: np.ndarray
+
+
+def _points_dataset(arrays: dict[str, np.ndarray]) -> xr.Dataset:
+    """Build the common representation: ``z`` with ``lat``/``lon`` along ``point``."""
+    return xr.Dataset(
+        {"z": ("point", arrays["z"])},
+        coords={"lat": ("point", arrays["lat"]), "lon": ("point", arrays["lon"])},
+    )
+
+
+def _read_csv(path: Path) -> xr.Dataset:
+    """Read a CSV with a header row naming ``lat``, ``lon``, ``z`` into points."""
+    # utf-8-sig strips a byte-order mark (e.g. from Excel); index_col=False keeps
+    # trailing delimiters from turning the first column into the index.
+    try:
+        df = pd.read_csv(path, engine="c", encoding="utf-8-sig", index_col=False)
+    except pd.errors.EmptyDataError as e:
+        raise ValueError(f"Topography file {path} is empty.") from e
+    df.columns = [str(c).strip() for c in df.columns]
+    if set(df.columns) != set(CUSTOM_TOPOGRAPHY_VARIABLES) or len(df.columns) != len(
+        CUSTOM_TOPOGRAPHY_VARIABLES
+    ):
+        raise ValueError(
+            f"Topography file {path} has columns {list(df.columns)}, but exactly "
+            f"{list(CUSTOM_TOPOGRAPHY_VARIABLES)} are expected."
+        )
+    # Non-numeric entries become NaN here and are reported by _validate.
+    arrays = {
+        name: pd.to_numeric(df[name], errors="coerce").to_numpy(dtype=np.float64)
+        for name in CUSTOM_TOPOGRAPHY_VARIABLES
+    }
+    return _points_dataset(arrays)
+
+
+def _read_netcdf(path: Path) -> xr.Dataset:
+    """Read a NetCDF file with variables ``lat``, ``lon``, ``z`` into points.
+
+    ``lat`` and ``lon`` may be 1-D coordinates of a gridded ``z(lat, lon)``, 2-D
+    arrays, or 1-D along the same dimension as ``z``; together their dimensions
+    must be exactly those of ``z``.
+    """
+    with xr.open_dataset(path) as ds:
+        missing = [v for v in CUSTOM_TOPOGRAPHY_VARIABLES if v not in ds.variables]
+        if missing:
+            raise ValueError(
+                f"Topography file {path} has no variable(s) {missing}; it has "
+                f"{sorted(map(str, ds.variables))}, but "
+                f"{list(CUSTOM_TOPOGRAPHY_VARIABLES)} are expected."
+            )
+        lat, lon, z = (ds[v] for v in CUSTOM_TOPOGRAPHY_VARIABLES)
+        if set(z.dims) != set(lat.dims) | set(lon.dims):
+            raise ValueError(
+                f"Topography file {path}: 'z' has dimensions {z.dims}, but it must "
+                f"have exactly the dimensions of 'lat' {lat.dims} and 'lon' "
+                f"{lon.dims} combined."
+            )
+        arrays = {}
+        for name, da in zip(
+            CUSTOM_TOPOGRAPHY_VARIABLES, xr.broadcast(lat, lon, z), strict=True
+        ):
+            if not np.issubdtype(da.dtype, np.number):
+                raise ValueError(
+                    f"Topography file {path}: '{name}' must be numeric, but has "
+                    f"dtype {da.dtype}."
+                )
+            arrays[name] = da.transpose(*z.dims).to_numpy().astype(np.float64).ravel()
+    return _points_dataset(arrays)
+
+
+def _read_points(path: Path) -> xr.Dataset:
+    """Read a CSV or NetCDF file, chosen by its extension, into points."""
+    suffix = path.suffix.lower()
+    if suffix in CSV_SUFFIXES:
+        return _read_csv(path)
+    if suffix in NETCDF_SUFFIXES:
+        return _read_netcdf(path)
+    raise ValueError(
+        f"Topography file {path} has extension '{path.suffix}'; a custom "
+        f"topography file must be CSV ({', '.join(CSV_SUFFIXES)}) or NetCDF "
+        f"({', '.join(NETCDF_SUFFIXES)})."
+    )
+
+
+def _validate(path: Path, points: xr.Dataset) -> bool:
+    """Validate the points; return whether longitudes are in [0, 360]."""
+    for name in CUSTOM_TOPOGRAPHY_VARIABLES:
+        n_bad = int((~np.isfinite(points[name].values)).sum())
+        if n_bad:
+            raise ValueError(
+                f"Topography file {path}: '{name}' has {n_bad} values that are "
+                "missing, non-numeric, NaN, or infinite."
+            )
+
+    lat_min, lat_max = float(points.lat.min()), float(points.lat.max())
+    if lat_min < -90 or lat_max > 90:
+        raise ValueError(
+            f"Topography file {path}: 'lat' must be within [-90, 90], but ranges "
+            f"from {lat_min} to {lat_max}."
+        )
+
+    lon_min, lon_max = float(points.lon.min()), float(points.lon.max())
+    if lon_min >= -180 and lon_max <= 180:
+        lon_0_360 = False
+    elif lon_min >= 0 and lon_max <= 360:
+        lon_0_360 = True
+    else:
+        raise ValueError(
+            f"Topography file {path}: 'lon' must be entirely in [-180, 180] or "
+            f"entirely in [0, 360], not a mix; it ranges from {lon_min} to "
+            f"{lon_max}."
+        )
+
+    z_min, z_max = float(points.z.min()), float(points.z.max())
+    if z_min >= 0:
+        raise ValueError(
+            f"Topography file {path}: 'z' has no negative values (range {z_min} to "
+            f"{z_max}); z must be elevation, negative below sea level (1 m of water "
+            "depth is -1). Positive-down depths must be negated."
+        )
+    if z_min < Z_MIN or z_max > Z_MAX:
+        raise ValueError(
+            f"Topography file {path}: 'z' must be within [{Z_MIN}, {Z_MAX}] meters, "
+            f"but ranges from {z_min} to {z_max}."
+        )
+    return lon_0_360
+
+
+def _switch_at_seam(points: xr.Dataset, lon_0_360: bool) -> xr.Dataset:
+    """Return the points in the lon convention in which they span less longitude."""
+    # wrap_longitudes: straddle=True gives [-180, 180], False gives [0, 360]
+    other = wrap_longitudes(points, straddle=lon_0_360, lon_names=("lon",))
+    if np.ptp(other.lon.values) < np.ptp(points.lon.values):
+        return other
+    return points
+
+
+def load_custom_topography(
+    path: str | Path,
+) -> CustomTopographyDataset | ScatteredTopography:
+    """Load and validate topography from a user-supplied CSV or NetCDF file.
+
+    The file type is chosen by extension. A CSV needs a header row naming the
+    columns ``lat``, ``lon``, and ``z`` (in any order); a NetCDF file needs
+    variables (or coordinates) named ``lat``, ``lon``, and ``z``. Both are first
+    read into the same dataset of points and then processed identically. ``z`` is
+    elevation in meters, negative below sea level.
+
+    If the points form a complete regular lat/lon grid (each lat/lon pair once), a
+    gridded dataset is returned; otherwise the points are returned as scattered
+    points. If the points are split at the longitude seam of their convention
+    (0/360 or -180/180), longitudes are switched to the convention in which the
+    points span less longitude.
+
+    Parameters
+    ----------
+    path : str | Path
+        Path to a single CSV or NetCDF file.
+
+    Returns
+    -------
+    CustomTopographyDataset | ScatteredTopography
+        Gridded data, or scattered points.
+
+    Raises
+    ------
+    ValueError
+        If ``path`` is not a single CSV or NetCDF file, or its variables or values
+        are invalid.
+    """
+    if isinstance(path, list | tuple):
+        raise ValueError("Custom topography requires a single file path.")
+
+    path = Path(path)
+    points = _read_points(path)
+    if points.sizes["point"] == 0:
+        raise ValueError(f"Topography file {path} contains no data points.")
+    lon_0_360 = _validate(path, points)
+    points = _switch_at_seam(points, lon_0_360)
+
+    lat, lon, z = (points[v].values for v in CUSTOM_TOPOGRAPHY_VARIABLES)
+    lat_vals, lat_idx = np.unique(lat, return_inverse=True)
+    lon_vals, lon_idx = np.unique(lon, return_inverse=True)
+    n_lat, n_lon = lat_vals.size, lon_vals.size
+    if n_lat < 2 or n_lon < 2:
+        raise ValueError(
+            f"Topography file {path} has {n_lat} distinct latitudes and {n_lon} "
+            "distinct longitudes; at least 2 of each are needed to cover an area."
+        )
+    n_points = z.size
+
+    pair_id = lat_idx.astype(np.int64) * n_lon + lon_idx
+    n_dup = n_points - np.unique(pair_id).size
+    if n_dup:
+        raise ValueError(
+            f"Topography file {path} has {n_dup} duplicate (lat, lon) pairs; each "
+            "pair must appear only once (longitudes 0 and 360, or -180 and 180, "
+            "are the same meridian)."
+        )
+
+    if n_points == n_lat * n_lon:
+        z2d = np.empty((n_lat, n_lon))
+        z2d[lat_idx, lon_idx] = z
+        ds = xr.Dataset(
+            {"z": (("lat", "lon"), z2d)}, coords={"lat": lat_vals, "lon": lon_vals}
+        )
+        return CustomTopographyDataset(
+            filename=path, ds_loader_fn=lambda: ds, use_dask=False
+        )
+
+    logging.warning(
+        f"The {n_points} points in {path} do not form a complete regular lat/lon "
+        f"grid ({n_lat} unique lats x {n_lon} unique lons != {n_points} points), so "
+        "they will be interpolated as scattered points, which may be slow for many "
+        "points. If the data is meant to be gridded, every lat/lon pair must appear "
+        "exactly once with identical coordinate values."
+    )
+    return ScatteredTopography(lat=lat, lon=lon, z=z)

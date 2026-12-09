@@ -1777,7 +1777,11 @@ def get_pkg_error_msg(purpose: str, package_name: str, option_name: str) -> str:
         Alternatively, install `roms-tools` with conda to include all dependencies.""")
 
 
-def wrap_longitudes(ds: xr.Dataset, straddle: bool) -> xr.Dataset:
+def wrap_longitudes(
+    ds: xr.Dataset,
+    straddle: bool,
+    lon_names: Sequence[str] = ("lon_rho", "lon_u", "lon_v"),
+) -> xr.Dataset:
     """
     Safely adjust longitude coordinates for datasets that may or may not cross
     the dateline. Only modifies longitude-like coordinates that are present.
@@ -1789,15 +1793,16 @@ def wrap_longitudes(ds: xr.Dataset, straddle: bool) -> xr.Dataset:
     straddle : bool
         - True: force longitudes into [-180, 180]
         - False: force longitudes into [0, 360]
+    lon_names : Sequence[str], optional
+        Names of the longitude coordinates to adjust; names not present in ``ds``
+        are skipped. Defaults to ``("lon_rho", "lon_u", "lon_v")``.
 
     Returns
     -------
     xr.Dataset
         A new dataset with adjusted longitude coordinates.
     """
-    lon_coords = ["lon_rho", "lon_u", "lon_v"]
-
-    for lon_name in lon_coords:
+    for lon_name in lon_names:
         if lon_name not in ds.coords:
             continue  # skip missing coordinate
 

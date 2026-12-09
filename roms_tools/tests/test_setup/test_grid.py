@@ -1519,3 +1519,55 @@ def test_custom_topography_roundtrip_yaml(tmp_path):
     grid.to_yaml(yaml_path)
     grid_from_file = Grid.from_yaml(yaml_path)
     xr.testing.assert_equal(grid.ds, grid_from_file.ds)
+
+
+def test_custom_topography_nan_land_matches_emod(tmp_path, caplog):
+    """Gridded data with NaN over land is filled like EMOD data and warns."""
+    lons = np.arange(-25, -5 + 0.125, 0.25)
+    lats = np.arange(60, 70 + 0.125, 0.25)
+    lon2d, lat2d = np.meshgrid(lons, lats)
+    z = -2000 - 500 * np.sin(np.radians(3 * lon2d)) * np.cos(np.radians(3 * lat2d))
+    z[(lat2d > 63.4) & (lat2d < 66.6) & (lon2d > -24.5) & (lon2d < -13.5)] = np.nan
+    df = pd.DataFrame({"lat": lat2d.ravel(), "lon": lon2d.ravel(), "z": z.ravel()})
+    csv = tmp_path / "nan_land.csv"
+    df.to_csv(csv, index=False)
+    emod_nc = tmp_path / "emod_like.nc"
+    xr.Dataset(
+        {"elevation": (("lat", "lon"), z)}, coords={"lat": lats, "lon": lons}
+    ).to_netcdf(emod_nc)
+
+    with caplog.at_level(logging.WARNING):
+        grid_csv = _custom_grid({"name": "custom", "path": csv})
+    assert "have no z (NaN)" in caplog.text
+    assert "water grid points" in caplog.text
+    assert "do not form a complete regular lat/lon grid" not in caplog.text
+    assert np.isfinite(grid_csv.ds["h"]).all()
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        grid_emod = _custom_grid({"name": "EMOD", "path": emod_nc})
+    assert "water grid points" not in caplog.text  # EMOD's checks are unchanged
+    xr.testing.assert_allclose(grid_csv.ds["h"], grid_emod.ds["h"])
+
+
+def _nan_box_csv(tmp_path, lat_range, lon_range):
+    df, csv, _ = _custom_bathymetry((-25, -5), (60, 70), 0.25, tmp_path)
+    box = df["lat"].between(*lat_range) & df["lon"].between(*lon_range)
+    df.loc[box, "z"] = np.nan
+    df.to_csv(csv, index=False)
+    return csv
+
+
+def test_custom_topography_nan_only_away_from_domain(tmp_path, caplog):
+    csv = _nan_box_csv(tmp_path, (60, 61), (-25, -23))
+    with caplog.at_level(logging.WARNING):
+        grid = _custom_grid({"name": "custom", "path": csv})
+    assert "have no z (NaN)" in caplog.text
+    assert "water grid points" not in caplog.text
+    assert np.isfinite(grid.ds["h"]).all()
+
+
+def test_custom_topography_no_valid_data_over_domain(tmp_path):
+    csv = _nan_box_csv(tmp_path, (62, 68), (-24, -6))
+    with pytest.raises(ValueError, match="no valid values in or around the grid"):
+        _custom_grid({"name": "custom", "path": csv})

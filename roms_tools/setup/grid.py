@@ -85,7 +85,9 @@ class Grid:
             ``z`` is elevation, negative below sea level; ``lon`` must be entirely in [-180, 180]
             or entirely in [0, 360]. A complete regular grid (each lat/lon pair once) is
             processed like the named sources; other point sets are interpolated linearly as
-            scattered points (slower, and warns where the points are sparse).
+            scattered points (slower, and warns where the points are sparse). A missing
+            (NaN) ``z`` is filled laterally in gridded data, as for EMOD, and dropped from
+            scattered points, with a warning.
         - "path" (Union[str, Path, List[Union[str, Path]]]): The path to the raw data file. Can be a string or a Path object.
 
         The default is "ETOPO5", which does not require a path.
@@ -359,7 +361,9 @@ class Grid:
                 elevation, negative below sea level; ``lon`` entirely in [-180, 180] or
                 entirely in [0, 360]. A complete regular grid is processed like the named
                 sources; other point sets are interpolated linearly as scattered points
-                (slower, and warns where the points are sparse).
+                (slower, and warns where the points are sparse). A missing (NaN) ``z`` is
+                filled laterally in gridded data, as for EMOD, and dropped from scattered
+                points, with a warning.
             - ``"path"`` (str or pathlib.Path): Path to the raw data file
 
             If not provided, `topography_source` will remain unchanged (i.e., the existing value will not be overwritten).

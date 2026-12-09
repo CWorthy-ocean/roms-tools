@@ -11,6 +11,7 @@ from scipy.spatial import QhullError
 
 from roms_tools.constants import R_EARTH
 from roms_tools.datasets.custom_topography import (
+    CustomTopographyDataset,
     ScatteredTopography,
     load_custom_topography,
 )
@@ -85,6 +86,8 @@ def add_topography(
         )
     else:
         hraw = _make_raw_topography(data, target_coords, verbose=verbose)
+        if isinstance(data, CustomTopographyDataset) and data.needs_lateral_fill:
+            _check_filled_custom_cells(data, target_coords)
     nan_check(hraw)
 
     # smooth topography domain-wide with Gaussian kernel to avoid grid scale instabilities
@@ -194,6 +197,51 @@ def _make_raw_topography(
     hraw = -hraw
 
     return hraw
+
+
+def _check_filled_custom_cells(data: CustomTopographyDataset, target_coords) -> None:
+    """Check custom gridded data whose missing cells were filled laterally.
+
+    Raises if the data has no valid cell in or around the grid domain, and warns
+    about water points whose depth comes partly from filled cells. Called after
+    :func:`_make_raw_topography`, so ``data.ds`` is the subdomain and its ``mask``
+    (1 where the file had data, 0 where it was filled) is unchanged by the fill.
+
+    Parameters
+    ----------
+    data : CustomTopographyDataset
+        The custom topography, after :func:`_make_raw_topography`.
+    target_coords : dict
+        Target coordinates; ``target_coords["mask"]`` is the ROMS land mask
+        (1 = water), or None, in which case no warning is given.
+
+    Raises
+    ------
+    ValueError
+        If every data cell in or around the grid domain is missing.
+    """
+    if not data.ds["mask"].any():
+        raise ValueError(
+            "The custom topography data has no valid values in or around the grid "
+            "domain (every cell there is missing), so the gaps cannot be filled."
+        )
+    roms_mask = target_coords.get("mask")
+    if roms_mask is None:
+        return
+    source_mask = LateralRegridToROMS(target_coords, data.dim_names).apply(
+        data.ds["mask"], method="linear"
+    )
+    water = roms_mask == 1
+    # Linear weights of a 0/1 mask sum to 1, so allow for rounding only.
+    n_from_filled = int(((source_mask < 0.999) & water).sum())
+    if n_from_filled:
+        n_water = int(water.sum())
+        logging.warning(
+            f"{n_from_filled} of {n_water} water grid points "
+            f"({100 * n_from_filled / n_water:.1f}%) take their depth at least "
+            "partly from topography cells that had no data and were filled "
+            "laterally. Check the depth there, or use data that covers them."
+        )
 
 
 def _make_raw_topography_from_points(

@@ -48,13 +48,50 @@ def test_extra_column(tmp_path):
 
 def test_non_numeric(tmp_path):
     df = pd.DataFrame({"lat": [0.0, 1.0], "lon": [0.0, 1.0], "z": [-1.0, "deep"]})
-    with pytest.raises(ValueError, match="'z' has 1 values"):
+    with pytest.raises(ValueError, match="'z' has 1 non-numeric values"):
         load_custom_topography(_write(tmp_path, df))
 
 
-def test_nan_blank(tmp_path):
-    df = pd.DataFrame({"lat": [0.0, np.nan], "lon": [0.0, 1.0], "z": [-1.0, -2.0]})
-    with pytest.raises(ValueError, match="'lat' has 1 values"):
+def test_nan_lat_dropped_then_nan_z_dropped_from_scattered(tmp_path, caplog):
+    df = _grid_df([0.0, 1.0, 2.0], [0.0, 1.0, 2.0])
+    df.loc[0, "z"] = np.nan
+    df.loc[4, "lat"] = np.nan  # written as a blank cell
+    with caplog.at_level(logging.WARNING):
+        data = load_custom_topography(_write(tmp_path, df))
+    assert "Dropping 1 of 9 points" in caplog.text  # missing lat
+    assert "Dropping 1 of 8 points" in caplog.text  # missing z, scattered
+    assert isinstance(data, ScatteredTopography)
+    assert data.z.size == 7
+
+
+def test_nan_z_in_gridded_data_is_masked_for_filling(tmp_path, caplog):
+    df = _grid_df([0.0, 1.0, 2.0], [0.0, 1.0, 2.0])
+    df.loc[4, "z"] = np.nan  # e.g. land marked as missing
+    with caplog.at_level(logging.WARNING):
+        data = load_custom_topography(_write(tmp_path, df))
+    assert "1 of 9 grid cells" in caplog.text
+    assert isinstance(data, CustomTopographyDataset)
+    assert data.needs_lateral_fill
+    assert int(data.ds["mask"].sum()) == 8
+    assert int(data.ds["mask"].sel(lat=1.0, lon=1.0)) == 0
+
+
+def test_complete_gridded_data_needs_no_fill(tmp_path):
+    data = load_custom_topography(_write(tmp_path, _grid_df([0.0, 1.0], [0.0, 1.0])))
+    assert not data.needs_lateral_fill
+    assert "mask" not in data.ds
+
+
+def test_all_nan(tmp_path):
+    df = pd.DataFrame({"lat": [0.0, 1.0], "lon": [0.0, 1.0], "z": [np.nan, np.nan]})
+    with pytest.raises(ValueError, match="no valid data points"):
+        load_custom_topography(_write(tmp_path, df))
+
+
+def test_infinite_value(tmp_path):
+    df = _grid_df([0.0, 1.0], [0.0, 1.0])
+    df.loc[0, "z"] = -np.inf
+    with pytest.raises(ValueError, match="'z' has 1 infinite values"):
         load_custom_topography(_write(tmp_path, df))
 
 
@@ -282,7 +319,7 @@ def test_netcdf_non_numeric(tmp_path):
 
 
 @pytest.mark.parametrize("fill_value", [True, False])
-def test_netcdf_nan_in_z(tmp_path, fill_value):
+def test_netcdf_nan_in_z_masked_for_filling(tmp_path, fill_value, caplog):
     z = np.full((2, 2), -5.0)
     z[0, 1] = np.nan
     ds = xr.Dataset(
@@ -291,8 +328,11 @@ def test_netcdf_nan_in_z(tmp_path, fill_value):
     encoding = {"z": {"_FillValue": -9999.0}} if fill_value else None
     path = tmp_path / "nan.nc"
     ds.to_netcdf(path, encoding=encoding)
-    with pytest.raises(ValueError, match="'z' has 1 values"):
-        load_custom_topography(path)
+    with caplog.at_level(logging.WARNING):
+        data = load_custom_topography(path)
+    assert "1 of 4 grid cells" in caplog.text
+    assert isinstance(data, CustomTopographyDataset)
+    assert data.needs_lateral_fill
 
 
 def test_netcdf_lon_mixed_conventions(tmp_path):
@@ -322,5 +362,5 @@ def test_uppercase_extensions(tmp_path):
 def test_empty_csv(tmp_path, content):
     path = tmp_path / "empty.csv"
     path.write_text(content)
-    with pytest.raises(ValueError, match="is empty|contains no data points"):
+    with pytest.raises(ValueError, match="is empty|contains no valid data points"):
         load_custom_topography(path)

@@ -27,7 +27,9 @@ class CustomTopographyDataset(LatLonDataset):
     """Topography from a user file whose points form a complete regular lat/lon grid.
 
     The data is not read from a file by this class; it is handed over through
-    ``ds_loader_fn`` by :func:`load_custom_topography`.
+    ``ds_loader_fn`` by :func:`load_custom_topography`. Grid cells without data
+    (NaN ``z``) are masked and filled laterally, as for EMOD data; pass
+    ``needs_lateral_fill=True`` when there are any.
     """
 
     _default_lateral_dask_chunk: ClassVar[int] = _DEFAULT_LAT_LON_LATERAL_CHUNK
@@ -37,6 +39,11 @@ class CustomTopographyDataset(LatLonDataset):
         default_factory=lambda: {"longitude": "lon", "latitude": "lat"}
     )
     needs_lateral_fill: bool = False
+
+    def post_process(self) -> None:
+        """Assign the mask of cells with data when some cells need filling."""
+        if self.needs_lateral_fill:
+            self.ds["mask"] = xr.where(self.ds[self.var_names["topo"]].isnull(), 0, 1)
 
 
 @dataclass(frozen=True)
@@ -80,11 +87,17 @@ def _read_csv(path: Path) -> xr.Dataset:
             f"Topography file {path} has columns {list(df.columns)}, but exactly "
             f"{list(CUSTOM_TOPOGRAPHY_VARIABLES)} are expected."
         )
-    # Non-numeric entries become NaN here and are reported by _validate.
-    arrays = {
-        name: pd.to_numeric(df[name], errors="coerce").to_numpy(dtype=np.float64)
-        for name in CUSTOM_TOPOGRAPHY_VARIABLES
-    }
+    arrays = {}
+    for name in CUSTOM_TOPOGRAPHY_VARIABLES:
+        values = pd.to_numeric(df[name], errors="coerce")
+        # Blank and "NaN" cells are missing values (dropped later); anything else
+        # that is not a number is an error.
+        n_bad = int((values.isna() & df[name].notna()).sum())
+        if n_bad:
+            raise ValueError(
+                f"Topography file {path}: '{name}' has {n_bad} non-numeric values."
+            )
+        arrays[name] = values.to_numpy(dtype=np.float64)
     return _points_dataset(arrays)
 
 
@@ -137,14 +150,28 @@ def _read_points(path: Path) -> xr.Dataset:
     )
 
 
+def _drop_missing(path: Path, points: xr.Dataset, names: tuple[str, ...]) -> xr.Dataset:
+    """Drop, with a warning, points where any of ``names`` is NaN."""
+    missing = np.zeros(points.sizes["point"], dtype=bool)
+    for name in names:
+        missing |= np.isnan(points[name].values)
+    n_missing = int(missing.sum())
+    if n_missing:
+        logging.warning(
+            f"Dropping {n_missing} of {missing.size} points in {path} that have a "
+            f"missing (NaN) {' or '.join(names)}."
+        )
+        points = points.isel(point=~missing)
+    return points
+
+
 def _validate(path: Path, points: xr.Dataset) -> bool:
     """Validate the points; return whether longitudes are in [0, 360]."""
     for name in CUSTOM_TOPOGRAPHY_VARIABLES:
-        n_bad = int((~np.isfinite(points[name].values)).sum())
+        n_bad = int(np.isinf(points[name].values).sum())
         if n_bad:
             raise ValueError(
-                f"Topography file {path}: '{name}' has {n_bad} values that are "
-                "missing, non-numeric, NaN, or infinite."
+                f"Topography file {path}: '{name}' has {n_bad} infinite values."
             )
 
     lat_min, lat_max = float(points.lat.min()), float(points.lat.max())
@@ -166,7 +193,7 @@ def _validate(path: Path, points: xr.Dataset) -> bool:
             f"{lon_max}."
         )
 
-    z_min, z_max = float(points.z.min()), float(points.z.max())
+    z_min, z_max = float(np.nanmin(points.z.values)), float(np.nanmax(points.z.values))
     if z_min >= 0:
         raise ValueError(
             f"Topography file {path}: 'z' has no negative values (range {z_min} to "
@@ -199,7 +226,11 @@ def load_custom_topography(
     columns ``lat``, ``lon``, and ``z`` (in any order); a NetCDF file needs
     variables (or coordinates) named ``lat``, ``lon``, and ``z``. Both are first
     read into the same dataset of points and then processed identically. ``z`` is
-    elevation in meters, negative below sea level.
+    elevation in meters, negative below sea level. Points with a missing (NaN)
+    ``lat`` or ``lon`` are dropped with a warning. A missing ``z`` (a blank cell or
+    a NetCDF fill value, e.g. land marked as missing) is filled laterally in
+    gridded data, as for EMOD data, and dropped from scattered points, with a
+    warning either way.
 
     If the points form a complete regular lat/lon grid (each lat/lon pair once), a
     gridded dataset is returned; otherwise the points are returned as scattered
@@ -227,9 +258,10 @@ def load_custom_topography(
         raise ValueError("Custom topography requires a single file path.")
 
     path = Path(path)
-    points = _read_points(path)
-    if points.sizes["point"] == 0:
-        raise ValueError(f"Topography file {path} contains no data points.")
+    # A point without a location is meaningless; a missing z is handled below.
+    points = _drop_missing(path, _read_points(path), ("lat", "lon"))
+    if points.sizes["point"] == 0 or points.z.isnull().all():
+        raise ValueError(f"Topography file {path} contains no valid data points.")
     lon_0_360 = _validate(path, points)
     points = _switch_at_seam(points, lon_0_360)
 
@@ -259,8 +291,18 @@ def load_custom_topography(
         ds = xr.Dataset(
             {"z": (("lat", "lon"), z2d)}, coords={"lat": lat_vals, "lon": lon_vals}
         )
+        n_nan = int(np.isnan(z).sum())
+        if n_nan:
+            logging.warning(
+                f"{n_nan} of {n_points} grid cells in the file {path} have no z (NaN); "
+                "those in or near the grid domain are filled laterally from the cells "
+                "around them before regridding."
+            )
         return CustomTopographyDataset(
-            filename=path, ds_loader_fn=lambda: ds, use_dask=False
+            filename=path,
+            ds_loader_fn=lambda: ds,
+            use_dask=False,
+            needs_lateral_fill=n_nan > 0,
         )
 
     logging.warning(
@@ -270,4 +312,6 @@ def load_custom_topography(
         "points. If the data is meant to be gridded, every lat/lon pair must appear "
         "exactly once with identical coordinate values."
     )
+    points = _drop_missing(path, points, ("z",))
+    lat, lon, z = (points[v].values for v in CUSTOM_TOPOGRAPHY_VARIABLES)
     return ScatteredTopography(lat=lat, lon=lon, z=z)

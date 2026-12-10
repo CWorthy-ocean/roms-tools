@@ -38,6 +38,21 @@ def _grid_df(lats, lons, shuffle=False):
     return df
 
 
+def _choose_whole_domain(data, buffer_points=1):
+    """Choose the subdomain of gridded data that holds every cell."""
+    lat, lon = data.ds["lat"].values, data.ds["lon"].values
+    lon2d, lat2d = np.meshgrid(lon, lat)
+    dims = ("eta_rho", "xi_rho")
+    data.choose_subdomain(
+        {
+            "lat": xr.DataArray(lat2d, dims=dims),
+            "lon": xr.DataArray(lon2d, dims=dims),
+            "straddle": bool(lon.min() < 0),
+        },
+        buffer_points=buffer_points,
+    )
+
+
 def test_missing_column(tmp_path):
     df = pd.DataFrame({"lat": [0.0], "lon": [0.0], "depth": [-1.0]})
     with pytest.raises(ValueError, match=r"missing: \['z'\]"):
@@ -77,10 +92,11 @@ def test_nan_lat_dropped_then_nan_z_dropped_from_scattered(tmp_path, caplog):
 def test_nan_z_in_gridded_data_is_masked_for_filling(tmp_path, caplog):
     df = _grid_df([0.0, 1.0, 2.0], [0.0, 1.0, 2.0])
     df.loc[4, "z"] = np.nan  # e.g. land marked as missing
-    with caplog.at_level(logging.WARNING):
-        data = load_custom_topography(_write(tmp_path, df))
-    assert "1 of 9 grid cells" in caplog.text
+    data = load_custom_topography(_write(tmp_path, df))
     assert isinstance(data, CustomTopographyDataset)
+    with caplog.at_level(logging.WARNING):
+        _choose_whole_domain(data)
+    assert "1 of 9 cells" in caplog.text
     assert data.needs_lateral_fill
     assert int(data.ds["mask"].sum()) == 8
     assert int(data.ds["mask"].sel(lat=1.0, lon=1.0)) == 0
@@ -88,6 +104,7 @@ def test_nan_z_in_gridded_data_is_masked_for_filling(tmp_path, caplog):
 
 def test_complete_gridded_data_needs_no_fill(tmp_path):
     data = load_custom_topography(_write(tmp_path, _grid_df([0.0, 1.0], [0.0, 1.0])))
+    _choose_whole_domain(data)
     assert not data.needs_lateral_fill
     assert "mask" not in data.ds
 
@@ -170,6 +187,14 @@ def test_gridded_repeated_pair_rejected_and_named(tmp_path):
         load_custom_topography(_write(tmp_path, df))
 
 
+def _write_as(tmp_path, lats, lons, fmt):
+    """Write gridded data from ``_grid_df`` as a CSV or a NetCDF file."""
+    if fmt == "csv":
+        return _write(tmp_path, _grid_df(lats, lons))
+    return _gridded_nc(tmp_path, np.asarray(lats), np.asarray(lons))
+
+
+@pytest.mark.parametrize("fmt", ["csv", "nc"])
 @pytest.mark.parametrize(
     ("lons", "seam"),
     [
@@ -177,19 +202,19 @@ def test_gridded_repeated_pair_rejected_and_named(tmp_path):
         (np.arange(0.0, 360.1, 30.0), r"\(0\.0, 0\.0\) and \(0\.0, 360\.0\)"),
     ],
 )
-def test_global_both_seam_meridians_names_points(tmp_path, lons, seam):
+def test_global_both_seam_meridians_names_points(tmp_path, lons, seam, fmt):
     # A gridline-registered global file includes both seam meridians; the error
     # names the points as written in the file, before any convention switch.
-    df = _grid_df([0.0, 1.0], lons)
     with pytest.raises(ValueError, match=rf"2 \(lat, lon\) pairs.*{seam}"):
-        load_custom_topography(_write(tmp_path, df))
+        load_custom_topography(_write_as(tmp_path, [0.0, 1.0], lons, fmt))
 
 
-def test_global_seam_error_lists_few_examples(tmp_path):
+@pytest.mark.parametrize("fmt", ["csv", "nc"])
+def test_global_seam_error_lists_few_examples(tmp_path, fmt):
     lats = np.arange(10.0)
-    df = _grid_df(lats, np.arange(-180.0, 180.1, 30.0))
+    path = _write_as(tmp_path, lats, np.arange(-180.0, 180.1, 30.0), fmt)
     with pytest.raises(ValueError, match=r"10 \(lat, lon\) pairs") as e:
-        load_custom_topography(_write(tmp_path, df))
+        load_custom_topography(path)
     assert len(re.findall(r"\) and \(", str(e.value))) == N_DUPLICATE_EXAMPLES
     assert f"and {10 - N_DUPLICATE_EXAMPLES} more" in str(e.value)
 
@@ -247,22 +272,24 @@ def test_scattered_warns(tmp_path, caplog):
     assert "do not form a complete regular lat/lon grid" in caplog.text
 
 
-def test_seam_switch_360_to_180(tmp_path):
-    df = _grid_df([0.0, 1.0], [350.0, 355.0, 5.0, 10.0])
-    data = load_custom_topography(_write(tmp_path, df))
-    np.testing.assert_array_equal(data.ds["lon"], [-10.0, -5.0, 5.0, 10.0])
-
-
-def test_seam_switch_180_to_360(tmp_path):
-    df = _grid_df([0.0, 1.0], [170.0, 175.0, -175.0, -170.0])
-    data = load_custom_topography(_write(tmp_path, df))
-    np.testing.assert_array_equal(data.ds["lon"], [170.0, 175.0, 185.0, 190.0])
-
-
-def test_global_unchanged(tmp_path):
-    lons = np.arange(0.0, 360.0, 30.0)
-    data = load_custom_topography(_write(tmp_path, _grid_df([0.0, 1.0], lons)))
-    np.testing.assert_array_equal(data.ds["lon"], lons)
+@pytest.mark.parametrize("fmt", ["csv", "nc"])
+@pytest.mark.parametrize(
+    ("lons", "expected"),
+    [
+        ([350.0, 355.0, 5.0, 10.0], [-10.0, -5.0, 5.0, 10.0]),
+        ([170.0, 175.0, -175.0, -170.0], [170.0, 175.0, 185.0, 190.0]),
+        ([0.0, 5.0, 10.0, 350.0, 355.0], [-10.0, -5.0, 0.0, 5.0, 10.0]),
+        (np.arange(0.0, 360.0, 30.0), np.arange(0.0, 360.0, 30.0)),  # global
+    ],
+)
+def test_seam_switch(tmp_path, lons, expected, fmt):
+    data = load_custom_topography(_write_as(tmp_path, [0.0, 1.0], lons, fmt))
+    np.testing.assert_array_equal(data.ds["lon"], expected)
+    # Each column of z moves with its longitude.
+    file_lons = np.asarray(lons, dtype=float)
+    z_file = _grid_df([0.0, 1.0], file_lons)["z"].to_numpy().reshape(2, -1)
+    cols = [np.flatnonzero(file_lons % 360 == e % 360)[0] for e in expected]
+    np.testing.assert_array_equal(data.ds["z"].values, z_file[:, cols])
 
 
 def test_single_latitude_rejected(tmp_path):
@@ -403,11 +430,13 @@ def test_netcdf_nan_in_z_masked_for_filling(tmp_path, fill_value, caplog):
     encoding = {"z": {"_FillValue": -9999.0}} if fill_value else None
     path = tmp_path / "nan.nc"
     ds.to_netcdf(path, encoding=encoding)
-    with caplog.at_level(logging.WARNING):
-        data = load_custom_topography(path)
-    assert "1 of 4 grid cells" in caplog.text
+    data = load_custom_topography(path)
     assert isinstance(data, CustomTopographyDataset)
+    with caplog.at_level(logging.WARNING):
+        _choose_whole_domain(data)
+    assert "1 of 4 cells" in caplog.text
     assert data.needs_lateral_fill
+    assert int(data.ds["mask"].sum()) == 3
 
 
 def test_netcdf_lon_mixed_conventions(tmp_path):
@@ -439,3 +468,81 @@ def test_empty_csv(tmp_path, content):
     path.write_text(content)
     with pytest.raises(ValueError, match="is empty|contains no valid data points"):
         load_custom_topography(path)
+
+
+def test_netcdf_gridded_read_lazily(tmp_path):
+    """Only the coordinates are read at load; z is read in the chosen subdomain."""
+    lats, lons = np.arange(0.0, 20.0), np.arange(0.0, 30.0)
+    data = load_custom_topography(_gridded_nc(tmp_path, lats, lons))
+    assert isinstance(data, CustomTopographyDataset)
+    assert not data.ds["z"].variable._in_memory
+    lon2d, lat2d = np.meshgrid([10.0, 12.0], [5.0, 7.0])
+    dims = ("eta_rho", "xi_rho")
+    data.choose_subdomain(
+        {
+            "lat": xr.DataArray(lat2d, dims=dims),
+            "lon": xr.DataArray(lon2d, dims=dims),
+            "straddle": False,
+        },
+        buffer_points=1,
+    )
+    assert data.ds["z"].variable._in_memory
+    assert data.ds["z"].shape == (5, 5)
+    expected = _grid_df(lats, lons)["z"].to_numpy().reshape(20, 30)[4:9, 9:14]
+    np.testing.assert_array_equal(data.ds["z"].values, expected)
+
+
+def test_netcdf_gridded_other_dimension_names(tmp_path):
+    z = _grid_df(LATS, LONS)["z"].to_numpy().reshape(3, 4)
+    ds = xr.Dataset(
+        {"z": (("y", "x"), z), "lat": ("y", LATS), "lon": ("x", LONS)},
+    )
+    data = load_custom_topography(_write_nc(tmp_path, ds))
+    expected = load_custom_topography(_write(tmp_path, _grid_df(LATS, LONS)))
+    xr.testing.assert_equal(data.ds, expected.ds)
+
+
+@pytest.mark.parametrize(
+    ("lats", "lons"),
+    [
+        ([0.0, 1.0, 1.0], [0.0, 1.0]),  # a repeated latitude row
+        ([0.0, 1.0], [0.0, 1.0, 0.0, 2.0]),  # a repeated longitude column
+        ([0.0, 0.0, 1.0], np.arange(-180.0, 180.1, 90.0)),  # both, and the seam
+    ],
+)
+def test_netcdf_repeated_coordinates_error_matches_points(tmp_path, lats, lons):
+    """The error for repeated 1-D coordinates names the points that CSV input does."""
+    nc = _gridded_nc(tmp_path, np.asarray(lats), np.asarray(lons))
+    csv = _write(tmp_path, _grid_df(lats, lons))
+    with pytest.raises(ValueError, match="appear more than once") as from_nc:
+        load_custom_topography(nc)
+    with pytest.raises(ValueError, match="appear more than once") as from_csv:
+        load_custom_topography(csv)
+    assert str(from_nc.value).replace(str(nc), "FILE") == str(from_csv.value).replace(
+        str(csv), "FILE"
+    )
+
+
+def test_netcdf_missing_coordinate_read_as_points(tmp_path, caplog):
+    z = np.full((3, 2), -5.0)
+    ds = xr.Dataset(
+        {"z": (("lat", "lon"), z)},
+        coords={"lat": [0.0, np.nan, 2.0], "lon": [0.0, 1.0]},
+    )
+    with caplog.at_level(logging.WARNING):
+        data = load_custom_topography(_write_nc(tmp_path, ds))
+    assert "Dropping 2 of 6 points" in caplog.text
+    assert isinstance(data, CustomTopographyDataset)
+    assert data.ds["z"].shape == (2, 2)
+
+
+def test_netcdf_gridded_z_checked_in_subdomain(tmp_path):
+    lats, lons = np.arange(10.0), np.arange(10.0)
+    z = _grid_df(lats, lons)["z"].to_numpy().reshape(10, 10)
+    z[:3, :3] = NODATA_MARKER
+    ds = xr.Dataset({"z": (("lat", "lon"), z)}, coords={"lat": lats, "lon": lons})
+    data = load_custom_topography(_write_nc(tmp_path, ds))
+    with pytest.raises(
+        ValueError, match=r"exactly -9999 at 9 points in or around the grid domain"
+    ):
+        _choose_whole_domain(data)

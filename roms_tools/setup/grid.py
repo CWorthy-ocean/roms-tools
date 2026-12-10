@@ -80,16 +80,27 @@ class Grid:
         Dictionary specifying the source of the topography data:
 
         - "name" (str): The name of the topography data source (e.g., "SRTM15", "custom").
-          - "custom": ``path`` is your own CSV file (``.csv``, header row naming ``lat``,
-            ``lon``, ``z``; other columns are ignored) or NetCDF file (``.nc``, variables
-            ``lat``, ``lon``, ``z``). ``z`` is elevation, negative below sea level; mark land
-            or missing values as NaN (a blank CSV cell), not -9999; ``lon`` must be entirely
-            in [-180, 180] or entirely in [0, 360]. A complete regular grid (each lat/lon
-            pair exactly once) is processed like the named sources; other point sets are
-            interpolated linearly as scattered points (slower, and warns where the points
-            are sparse), with ``z`` averaged over repeated positions. A missing (NaN) ``z``
-            is filled laterally in gridded data, as for EMOD, and dropped from scattered
-            points, with a warning.
+          With "custom", ``path`` is your own topography file:
+
+          - A CSV file (``.csv``) has a header row naming the columns ``lat``, ``lon``,
+            and ``z``, in any order. Other columns are ignored.
+          - A NetCDF file (``.nc``) has variables ``lat``, ``lon``, and ``z``: a gridded
+            ``z(lat, lon)``, 2-D ``lat`` and ``lon``, or a list of points. A gridded
+            ``z(lat, lon)`` on 1-D ``lat`` and ``lon`` is read only around the grid,
+            so the file can be large; use this layout for large data.
+          - ``z`` is elevation in meters, negative below sea level (1 m of water is -1).
+            Mark land and missing values as NaN (a blank CSV cell), not -9999.
+          - ``lat`` is within [-90, 90], and ``lon`` is entirely in [-180, 180] or
+            entirely in [0, 360].
+          - If every lat/lon pair appears exactly once, the file is gridded and is
+            processed like the named sources, with missing ``z`` filled from the
+            surrounding cells.
+          - Any other set of points is scattered and is interpolated linearly, which is
+            slower and warns where the points are sparse. Missing ``z`` is dropped, and
+            ``z`` is averaged over repeated positions. Grid points outside the area the
+            points cover, such as land, take the depth of the nearest point, so the
+            points need to cover only the water.
+
         - "path" (Union[str, Path, List[Union[str, Path]]]): The path to the raw data file. Can be a string or a Path object.
 
         The default is "ETOPO5", which does not require a path.
@@ -357,17 +368,9 @@ class Grid:
         topography_source : dict, optional
             Dictionary specifying the topography data source with keys:
 
-            - ``"name"`` (str): Name of the topography dataset (e.g. ``"SRTM15"``, ``"custom"``)
-              - ``"custom"`` takes your own CSV file (header row naming ``lat``, ``lon``,
-                ``z``; other columns are ignored) or NetCDF file (variables ``lat``,
-                ``lon``, ``z``); ``z`` is elevation, negative below sea level, with land
-                or missing values marked NaN (a blank CSV cell), not -9999; ``lon``
-                entirely in [-180, 180] or entirely in [0, 360]. A complete regular grid
-                (each lat/lon pair exactly once) is processed like the named sources;
-                other point sets are interpolated linearly as scattered points (slower,
-                and warns where the points are sparse), with ``z`` averaged over
-                repeated positions. A missing (NaN) ``z`` is filled laterally in gridded
-                data, as for EMOD, and dropped from scattered points, with a warning.
+            - ``"name"`` (str): Name of the topography dataset (e.g. ``"SRTM15"``,
+              ``"custom"``). For the file a ``"custom"`` source needs, see
+              ``topography_source`` in :class:`Grid`.
             - ``"path"`` (str or pathlib.Path): Path to the raw data file
 
             If not provided, `topography_source` will remain unchanged (i.e., the existing value will not be overwritten).
@@ -406,6 +409,15 @@ class Grid:
             )
 
         name = topography_source["name"]  # type: ignore[index]
+        # Store the path as a string, so the source can be written to YAML and NetCDF
+        path = topography_source.get("path")  # type: ignore[union-attr]
+        if path is not None:
+            topography_source = {
+                **topography_source,
+                "path": [str(p) for p in path]
+                if isinstance(path, list | tuple)
+                else str(path),
+            }
 
         # Extract target coordinates for processing
         target_coords = get_target_coords(self)

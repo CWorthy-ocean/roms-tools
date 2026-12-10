@@ -1,4 +1,5 @@
 import logging
+import re
 
 import numpy as np
 import pandas as pd
@@ -6,6 +7,9 @@ import pytest
 import xarray as xr
 
 from roms_tools.datasets.custom_topography import (
+    N_DUPLICATE_EXAMPLES,
+    NODATA_MARKER,
+    NODATA_MAX_POINTS,
     Z_MAX,
     Z_MIN,
     CustomTopographyDataset,
@@ -35,15 +39,21 @@ def _grid_df(lats, lons, shuffle=False):
 
 
 def test_missing_column(tmp_path):
-    path = _write(tmp_path, pd.DataFrame({"lat": [0.0], "lon": [0.0]}))
-    with pytest.raises(ValueError, match="exactly"):
-        load_custom_topography(path)
-
-
-def test_extra_column(tmp_path):
-    df = pd.DataFrame({"lat": [0.0], "lon": [0.0], "z": [-1.0], "extra": [1]})
-    with pytest.raises(ValueError, match="exactly"):
+    df = pd.DataFrame({"lat": [0.0], "lon": [0.0], "depth": [-1.0]})
+    with pytest.raises(ValueError, match=r"missing: \['z'\]"):
         load_custom_topography(_write(tmp_path, df))
+
+
+def test_extra_columns_ignored(tmp_path, caplog):
+    df = _grid_df([0.0, 1.0], [0.0, 1.0])
+    with_extra = df.assign(uncertainty=5.0, source="survey")[
+        ["uncertainty", "z", "lat", "source", "lon"]
+    ]
+    with caplog.at_level(logging.INFO):
+        data = load_custom_topography(_write(tmp_path, with_extra, "extra.csv"))
+    assert "ignoring all other columns: ['uncertainty', 'source']" in caplog.text
+    expected = load_custom_topography(_write(tmp_path, df))
+    xr.testing.assert_identical(data.ds, expected.ds)
 
 
 def test_non_numeric(tmp_path):
@@ -131,12 +141,77 @@ def test_z_above_max(tmp_path):
         load_custom_topography(_write(tmp_path, df))
 
 
-def test_duplicate_pairs(tmp_path):
-    df = pd.DataFrame(
-        {"lat": [0.0, 0.0, 1.0], "lon": [0.0, 0.0, 1.0], "z": [-1.0, -2.0, -3.0]}
-    )
-    with pytest.raises(ValueError, match="1 duplicate"):
+@pytest.mark.parametrize("n_marker", [NODATA_MAX_POINTS + 1, 50])
+def test_nodata_marker_rejected(tmp_path, n_marker):
+    df = _grid_df(np.arange(10.0), np.arange(10.0))
+    df.loc[: n_marker - 1, "z"] = NODATA_MARKER
+    with pytest.raises(
+        ValueError, match=rf"exactly -9999 at {n_marker} points.*different value"
+    ):
         load_custom_topography(_write(tmp_path, df))
+
+
+def test_few_nodata_marker_values_accepted(tmp_path):
+    # A handful of real -9999 m depths (e.g. in a trench) is not a no-data marker.
+    df = _grid_df(np.arange(10.0), np.arange(10.0))
+    df.loc[: NODATA_MAX_POINTS - 1, "z"] = NODATA_MARKER
+    data = load_custom_topography(_write(tmp_path, df))
+    assert int((data.ds["z"] == NODATA_MARKER).sum()) == NODATA_MAX_POINTS
+
+
+def test_gridded_repeated_pair_rejected_and_named(tmp_path):
+    df = _grid_df([0.0, 1.0], [0.0, 1.0])
+    df = pd.concat([df, df.iloc[[2]].assign(z=-50.0)], ignore_index=True)
+    with pytest.raises(
+        ValueError,
+        match=r"1 \(lat, lon\) pairs appear more than once: "
+        r"\(1\.0, 0\.0\) and \(1\.0, 0\.0\)\. Gridded data",
+    ):
+        load_custom_topography(_write(tmp_path, df))
+
+
+@pytest.mark.parametrize(
+    ("lons", "seam"),
+    [
+        (np.arange(-180.0, 180.1, 30.0), r"\(0\.0, -180\.0\) and \(0\.0, 180\.0\)"),
+        (np.arange(0.0, 360.1, 30.0), r"\(0\.0, 0\.0\) and \(0\.0, 360\.0\)"),
+    ],
+)
+def test_global_both_seam_meridians_names_points(tmp_path, lons, seam):
+    # A gridline-registered global file includes both seam meridians; the error
+    # names the points as written in the file, before any convention switch.
+    df = _grid_df([0.0, 1.0], lons)
+    with pytest.raises(ValueError, match=rf"2 \(lat, lon\) pairs.*{seam}"):
+        load_custom_topography(_write(tmp_path, df))
+
+
+def test_global_seam_error_lists_few_examples(tmp_path):
+    lats = np.arange(10.0)
+    df = _grid_df(lats, np.arange(-180.0, 180.1, 30.0))
+    with pytest.raises(ValueError, match=r"10 \(lat, lon\) pairs") as e:
+        load_custom_topography(_write(tmp_path, df))
+    assert len(re.findall(r"\) and \(", str(e.value))) == N_DUPLICATE_EXAMPLES
+    assert f"and {10 - N_DUPLICATE_EXAMPLES} more" in str(e.value)
+
+
+def test_scattered_repeated_positions_averaged(tmp_path, caplog):
+    # The point with a missing z comes first, so the repeated positions are matched
+    # only if the ids stay aligned with the points after it is dropped.
+    df = pd.DataFrame(
+        {
+            "lat": [3.0, 0.0, 0.0, 1.0, 2.0, 0.5],
+            "lon": [3.0, 0.0, 0.0, 1.0, 0.0, 2.0],
+            "z": [np.nan, -10.0, -20.0, -30.0, -40.0, -50.0],
+        }
+    )
+    with caplog.at_level(logging.INFO):
+        data = load_custom_topography(_write(tmp_path, df))
+    assert isinstance(data, ScatteredTopography)
+    assert "1 of 5 points" in caplog.text
+    assert data.z.size == 4
+    at_origin = (data.lat == 0.0) & (data.lon == 0.0)
+    assert data.z[at_origin].tolist() == [-15.0]
+    np.testing.assert_array_equal(np.sort(data.z), [-50.0, -40.0, -30.0, -15.0])
 
 
 def test_list_path(tmp_path):

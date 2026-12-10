@@ -28,6 +28,11 @@ from roms_tools.setup.utils import (
     latlon_to_xyz,
 )
 
+# Buffer around the grid when trimming the topography data: in data points for
+# gridded sources, in grid spacings (or data spacings, if sparser) for scattered
+# points.
+BUFFER_POINTS = 3
+
 
 def add_topography(
     ds,
@@ -178,7 +183,10 @@ def _make_raw_topography(
         The regridded topography data with the sign flipped (bathymetry positive).
     """
     data.choose_subdomain(
-        target_coords, buffer_points=3, unchunk_lateral_dims=True, verbose=verbose
+        target_coords,
+        buffer_points=BUFFER_POINTS,
+        unchunk_lateral_dims=True,
+        verbose=verbose,
     )
     # Enforce double precision to ensure reproducibility
     data.convert_to_float64()
@@ -279,16 +287,32 @@ def _make_raw_topography_from_points(
     tlat = target_coords["lat"]
     tlon = target_coords["lon"]
 
+    # Align target longitudes with the data's longitude range
+    ref = (data.lon.min() + data.lon.max()) / 2
+    tlon_aligned = (tlon.values - ref + 180) % 360 - 180 + ref
+
     if verbose:
         start_time = time.time()
-    tree = build_kdtree_from_latlon(data.lat, data.lon)
-    chord, _ = tree.query(
-        latlon_to_xyz(tlat.values.ravel(), tlon.values.ravel()), workers=-1
-    )
-    nn_dist = tlat.copy(data=(2 * R_EARTH * np.arcsin(chord / 2)).reshape(tlat.shape))
+    # Trim the points to the grid's bounding box plus a buffer before any further
+    # work, as choose_subdomain does for the gridded sources: first a buffer of
+    # BUFFER_POINTS grid spacings, widened to BUFFER_POINTS nearest-data distances
+    # where the data is sparser than the grid. A point outside the trimmed set is
+    # farther from every grid point than the buffer, so the distances measured on
+    # the trimmed set are the distances to the nearest point in the whole file.
+    max_spacing = float(grid_spacing.max())
+    buffer = BUFFER_POINTS * max_spacing
+    keep = _points_near_grid(data, tlat.values, tlon_aligned, buffer)
+    if not keep.any():
+        # No point lies that close to the grid: measure from all of them instead.
+        keep = np.ones(data.z.size, dtype=bool)
+    nn_dist = _nearest_data_distance(data, keep, tlat, tlon)
+    needed = BUFFER_POINTS * float(nn_dist.max()) + max_spacing
+    if needed > buffer:
+        keep = _points_near_grid(data, tlat.values, tlon_aligned, needed)
+        nn_dist = _nearest_data_distance(data, keep, tlat, tlon)
     if verbose:
         logging.info(
-            f"Nearest-data distances for the topography: {time.time() - start_time:.3f} seconds"
+            f"Trimming the topography points and measuring nearest-data distances: {time.time() - start_time:.3f} seconds"
         )
 
     n_far = int((nn_dist > grid_spacing).sum())
@@ -301,21 +325,6 @@ def _make_raw_topography_from_points(
             "inaccurate; consider denser data."
         )
 
-    # Align target longitudes with the data's longitude range
-    ref = (data.lon.min() + data.lon.max()) / 2
-    tlon_aligned = (tlon.values - ref + 180) % 360 - 180 + ref
-
-    # Crop the data to the target bounding box plus a margin
-    meters_to_deg = 360 / (2 * np.pi * R_EARTH)
-    margin_lat = (3 * float(nn_dist.max()) + float(grid_spacing.max())) * meters_to_deg
-    max_abs_lat = min(np.abs(tlat.values).max() + margin_lat, 90.0)
-    margin_lon = margin_lat / max(np.cos(np.radians(max_abs_lat)), 0.01)
-    keep = (
-        (data.lat >= tlat.values.min() - margin_lat)
-        & (data.lat <= tlat.values.max() + margin_lat)
-        & (data.lon >= tlon_aligned.min() - margin_lon)
-        & (data.lon <= tlon_aligned.max() + margin_lon)
-    )
     if keep.sum() < 3:
         raise ValueError(
             "The custom topography data does not cover the grid domain: fewer than 3 "
@@ -343,6 +352,70 @@ def _make_raw_topography_from_points(
 
     # flip sign so that bathymetry is positive
     return -hraw
+
+
+def _points_near_grid(
+    data: ScatteredTopography,
+    tlat: np.ndarray,
+    tlon_aligned: np.ndarray,
+    buffer: float,
+) -> np.ndarray:
+    """Select the points inside the grid's lat/lon bounding box plus a buffer.
+
+    Parameters
+    ----------
+    data : ScatteredTopography
+        Topography points.
+    tlat, tlon_aligned : np.ndarray
+        Target latitudes and longitudes in degrees, the longitudes aligned with
+        the data's longitude range.
+    buffer : float
+        Buffer around the bounding box in meters.
+
+    Returns
+    -------
+    np.ndarray
+        Boolean mask over the points.
+    """
+    meters_to_deg = 360 / (2 * np.pi * R_EARTH)
+    margin_lat = buffer * meters_to_deg
+    max_abs_lat = min(np.abs(tlat).max() + margin_lat, 90.0)
+    margin_lon = margin_lat / max(np.cos(np.radians(max_abs_lat)), 0.01)
+    return (
+        (data.lat >= tlat.min() - margin_lat)
+        & (data.lat <= tlat.max() + margin_lat)
+        & (data.lon >= tlon_aligned.min() - margin_lon)
+        & (data.lon <= tlon_aligned.max() + margin_lon)
+    )
+
+
+def _nearest_data_distance(
+    data: ScatteredTopography,
+    keep: np.ndarray,
+    tlat: xr.DataArray,
+    tlon: xr.DataArray,
+) -> xr.DataArray:
+    """Great-circle distance in meters from each target point to the nearest kept point.
+
+    Parameters
+    ----------
+    data : ScatteredTopography
+        Topography points.
+    keep : np.ndarray
+        Boolean mask of the points to search.
+    tlat, tlon : xr.DataArray
+        Target latitudes and longitudes in degrees, 2-D on (eta_rho, xi_rho).
+
+    Returns
+    -------
+    xr.DataArray
+        Distances on the target grid.
+    """
+    tree = build_kdtree_from_latlon(data.lat[keep], data.lon[keep])
+    chord, _ = tree.query(
+        latlon_to_xyz(tlat.values.ravel(), tlon.values.ravel()), workers=-1
+    )
+    return tlat.copy(data=(2 * R_EARTH * np.arcsin(chord / 2)).reshape(tlat.shape))
 
 
 def _smooth_topography_globally(hraw, factor, area) -> xr.DataArray:

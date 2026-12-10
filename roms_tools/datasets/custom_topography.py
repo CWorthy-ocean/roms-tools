@@ -21,6 +21,15 @@ NETCDF_SUFFIXES = (".nc", ".nc4", ".netcdf")
 Z_MIN = -11100.0
 Z_MAX = 9000.0
 
+# A common no-data marker that lies inside [Z_MIN, Z_MAX]. More than
+# NODATA_MAX_POINTS points at exactly this value are taken to be land or missing
+# data marked with it, not real depths, and raise an error.
+NODATA_MARKER = -9999.0
+NODATA_MAX_POINTS = 5
+
+# Number of example points named in the error for repeated (lat, lon) pairs
+N_DUPLICATE_EXAMPLES = 5
+
 
 @dataclass(kw_only=True)
 class CustomTopographyDataset(LatLonDataset):
@@ -72,7 +81,10 @@ def _points_dataset(arrays: dict[str, np.ndarray]) -> xr.Dataset:
 
 
 def _read_csv(path: Path) -> xr.Dataset:
-    """Read a CSV with a header row naming ``lat``, ``lon``, ``z`` into points."""
+    """Read a CSV with a header row naming ``lat``, ``lon``, ``z`` into points.
+
+    Other columns are ignored, with a log message naming them.
+    """
     # utf-8-sig strips a byte-order mark (e.g. from Excel); index_col=False keeps
     # trailing delimiters from turning the first column into the index.
     try:
@@ -80,12 +92,17 @@ def _read_csv(path: Path) -> xr.Dataset:
     except pd.errors.EmptyDataError as e:
         raise ValueError(f"Topography file {path} is empty.") from e
     df.columns = [str(c).strip() for c in df.columns]
-    if set(df.columns) != set(CUSTOM_TOPOGRAPHY_VARIABLES) or len(df.columns) != len(
-        CUSTOM_TOPOGRAPHY_VARIABLES
-    ):
+    missing = [c for c in CUSTOM_TOPOGRAPHY_VARIABLES if c not in df.columns]
+    if missing:
         raise ValueError(
-            f"Topography file {path} has columns {list(df.columns)}, but exactly "
-            f"{list(CUSTOM_TOPOGRAPHY_VARIABLES)} are expected."
+            f"Topography file {path} has columns {list(df.columns)}, but needs the "
+            f"columns {list(CUSTOM_TOPOGRAPHY_VARIABLES)}; missing: {missing}."
+        )
+    ignored = [c for c in df.columns if c not in CUSTOM_TOPOGRAPHY_VARIABLES]
+    if ignored:
+        logging.info(
+            f"Using the columns {list(CUSTOM_TOPOGRAPHY_VARIABLES)} of {path}; "
+            f"ignoring all other columns: {ignored}."
         )
     arrays = {}
     for name in CUSTOM_TOPOGRAPHY_VARIABLES:
@@ -205,6 +222,17 @@ def _validate(path: Path, points: xr.Dataset) -> bool:
             f"Topography file {path}: 'z' must be within [{Z_MIN}, {Z_MAX}] meters, "
             f"but ranges from {z_min} to {z_max}."
         )
+    n_marker = int(np.count_nonzero(points.z.values == NODATA_MARKER))
+    if n_marker > NODATA_MAX_POINTS:
+        raise ValueError(
+            f"Topography file {path}: 'z' is exactly {NODATA_MARKER:g} at {n_marker} "
+            f"points. {NODATA_MARKER:g} is a common no-data marker, so these points "
+            "are probably land or missing data rather than "
+            f"{-NODATA_MARKER:g} m of water. Use a different value for them: leave "
+            "the CSV cell blank or set the NetCDF value to NaN (missing z is filled "
+            "in gridded data and dropped from scattered points), or give the land "
+            "elevation."
+        )
     return lon_0_360
 
 
@@ -223,20 +251,23 @@ def load_custom_topography(
     """Load and validate topography from a user-supplied CSV or NetCDF file.
 
     The file type is chosen by extension. A CSV needs a header row naming the
-    columns ``lat``, ``lon``, and ``z`` (in any order); a NetCDF file needs
-    variables (or coordinates) named ``lat``, ``lon``, and ``z``. Both are first
-    read into the same dataset of points and then processed identically. ``z`` is
-    elevation in meters, negative below sea level. Points with a missing (NaN)
-    ``lat`` or ``lon`` are dropped with a warning. A missing ``z`` (a blank cell or
-    a NetCDF fill value, e.g. land marked as missing) is filled laterally in
-    gridded data, as for EMOD data, and dropped from scattered points, with a
+    columns ``lat``, ``lon``, and ``z`` (in any order; other columns are ignored);
+    a NetCDF file needs variables (or coordinates) named ``lat``, ``lon``, and
+    ``z``. Both are first read into the same dataset of points and then processed
+    identically. ``z`` is elevation in meters, negative below sea level; more than
+    ``NODATA_MAX_POINTS`` values of exactly ``NODATA_MARKER`` (-9999) raise an
+    error, because they are probably land or missing data. Points with a missing
+    (NaN) ``lat`` or ``lon`` are dropped with a warning. A missing ``z`` (a blank
+    cell or a NetCDF fill value, e.g. land marked as missing) is filled laterally
+    in gridded data, as for EMOD data, and dropped from scattered points, with a
     warning either way.
 
-    If the points form a complete regular lat/lon grid (each lat/lon pair once), a
-    gridded dataset is returned; otherwise the points are returned as scattered
-    points. If the points are split at the longitude seam of their convention
-    (0/360 or -180/180), longitudes are switched to the convention in which the
-    points span less longitude.
+    If every pair of the distinct latitudes and longitudes is present, the data is
+    gridded and each pair must appear exactly once; a gridded dataset is returned.
+    Otherwise the points are returned as scattered points, with ``z`` averaged
+    over points that share a position. If the points are split at the longitude
+    seam of their convention (0/360 or -180/180), longitudes are switched to the
+    convention in which the points span less longitude.
 
     Parameters
     ----------
@@ -263,6 +294,7 @@ def load_custom_topography(
     if points.sizes["point"] == 0 or points.z.isnull().all():
         raise ValueError(f"Topography file {path} contains no valid data points.")
     lon_0_360 = _validate(path, points)
+    file_lon = points.lon.values  # as written in the file, for error messages
     points = _switch_at_seam(points, lon_0_360)
 
     lat, lon, z = (points[v].values for v in CUSTOM_TOPOGRAPHY_VARIABLES)
@@ -277,15 +309,13 @@ def load_custom_topography(
     n_points = z.size
 
     pair_id = lat_idx.astype(np.int64) * n_lon + lon_idx
-    n_dup = n_points - np.unique(pair_id).size
-    if n_dup:
-        raise ValueError(
-            f"Topography file {path} has {n_dup} duplicate (lat, lon) pairs; each "
-            "pair must appear only once (longitudes 0 and 360, or -180 and 180, "
-            "are the same meridian)."
-        )
+    n_pairs = np.unique(pair_id).size
 
-    if n_points == n_lat * n_lon:
+    if n_pairs == n_lat * n_lon:
+        # Every lat/lon pair is present, so the data is gridded and each pair must
+        # appear exactly once.
+        if n_pairs < n_points:
+            raise _repeated_pairs_error(path, pair_id, lat, file_lon)
         z2d = np.empty((n_lat, n_lon))
         z2d[lat_idx, lon_idx] = z
         ds = xr.Dataset(
@@ -307,11 +337,76 @@ def load_custom_topography(
 
     logging.warning(
         f"The {n_points} points in {path} do not form a complete regular lat/lon "
-        f"grid ({n_lat} unique lats x {n_lon} unique lons != {n_points} points), so "
-        "they will be interpolated as scattered points, which may be slow for many "
-        "points. If the data is meant to be gridded, every lat/lon pair must appear "
-        "exactly once with identical coordinate values."
+        f"grid ({n_lat} unique lats x {n_lon} unique lons != {n_pairs} unique "
+        "lat/lon pairs), so they will be interpolated as scattered points, which may "
+        "be slow for many points. If the data is meant to be gridded, every lat/lon "
+        "pair must appear exactly once with identical coordinate values."
     )
+    has_z = ~np.isnan(z)  # the points _drop_missing keeps, in the same order
     points = _drop_missing(path, points, ("z",))
+    if n_pairs < n_points:  # some positions repeat
+        points = _average_repeated_points(path, points, pair_id[has_z])
     lat, lon, z = (points[v].values for v in CUSTOM_TOPOGRAPHY_VARIABLES)
     return ScatteredTopography(lat=lat, lon=lon, z=z)
+
+
+def _repeated_pairs_error(
+    path: Path, pair_id: np.ndarray, lat: np.ndarray, lon: np.ndarray
+) -> ValueError:
+    """Build the error for gridded data in which some (lat, lon) pairs repeat.
+
+    ``lat`` and ``lon`` are the coordinates as written in the file, so the message
+    names the points the user wrote (e.g. both -180 and 180), not the points after
+    a longitude-convention switch.
+    """
+    ids, counts = np.unique(pair_id, return_counts=True)
+    repeated = ids[counts > 1]
+    examples = [
+        " and ".join(
+            f"({float(lat[i])}, {float(lon[i])})"
+            for i in np.flatnonzero(pair_id == pid)
+        )
+        for pid in repeated[:N_DUPLICATE_EXAMPLES]
+    ]
+    n_more = repeated.size - len(examples)
+    more = f"; and {n_more} more" if n_more else ""
+    return ValueError(
+        f"Topography file {path} forms a regular lat/lon grid, but "
+        f"{repeated.size} (lat, lon) pairs appear more than once: "
+        f"{'; '.join(examples)}{more}. Gridded data needs each pair exactly once, "
+        "so remove the repeated points. Longitudes 0 and 360, or -180 and 180, are "
+        "the same meridian, so a global file must not include both."
+    )
+
+
+def _average_repeated_points(
+    path: Path, points: xr.Dataset, pair_id: np.ndarray
+) -> xr.Dataset:
+    """Average ``z`` over scattered points that share a (lat, lon) position.
+
+    The linear interpolator accepts repeated positions but keeps only one of their
+    values, chosen by the order of the points; averaging makes the result
+    independent of that order.
+
+    Parameters
+    ----------
+    path : Path
+        The topography file, for the log message.
+    points : xr.Dataset
+        The points, with no missing ``z``.
+    pair_id : np.ndarray
+        Integer id of each point's (lat, lon) position, equal for equal positions
+        and aligned with ``points``.
+    """
+    ids, first, inverse = np.unique(pair_id, return_index=True, return_inverse=True)
+    n_repeated = pair_id.size - ids.size
+    if not n_repeated:
+        return points
+    lat, lon, z = (points[v].values for v in CUSTOM_TOPOGRAPHY_VARIABLES)
+    inverse = inverse.ravel()
+    z_mean = np.bincount(inverse, weights=z) / np.bincount(inverse)
+    logging.info(
+        f"{n_repeated} of {z.size} points in {path} repeat the (lat, lon) of another "
+        "point; z is averaged over each repeated position."
+    )
+    return _points_dataset({"lat": lat[first], "lon": lon[first], "z": z_mean})

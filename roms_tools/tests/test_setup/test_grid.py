@@ -1571,3 +1571,68 @@ def test_custom_topography_no_valid_data_over_domain(tmp_path):
     csv = _nan_box_csv(tmp_path, (62, 68), (-24, -6))
     with pytest.raises(ValueError, match="no valid values in or around the grid"):
         _custom_grid({"name": "custom", "path": csv})
+
+
+def _thinned_csv(df, tmp_path, name="thinned.csv"):
+    rng = np.random.default_rng(0)
+    thinned = df[rng.random(len(df)) > 0.1]
+    path = tmp_path / name
+    thinned.to_csv(path, index=False)
+    return thinned, path
+
+
+def test_custom_topography_scattered_trimmed_before_kdtree(tmp_path, monkeypatch):
+    """Scattered points far from the grid are dropped before the KD-tree is built."""
+    import roms_tools.setup.topography as topography
+
+    df, csv, _ = _custom_bathymetry((-25, -5), (60, 70), 0.25, tmp_path)
+    thinned, path = _thinned_csv(df, tmp_path)
+    tree_sizes = []
+    build = topography.build_kdtree_from_latlon
+
+    def recording_build(lat, lon):
+        tree_sizes.append(len(lat))
+        return build(lat, lon)
+
+    monkeypatch.setattr(topography, "build_kdtree_from_latlon", recording_build)
+    grid_scat = _custom_grid({"name": "custom", "path": path})
+    assert tree_sizes
+    assert max(tree_sizes) < len(thinned)
+
+    grid_full = _custom_grid({"name": "custom", "path": csv})
+    npt.assert_allclose(grid_scat.ds["h"], grid_full.ds["h"], rtol=0.05)
+
+
+def test_custom_topography_scattered_sparser_than_buffer(tmp_path, caplog):
+    """Data points farther apart than the initial buffer still cover the grid."""
+    df, _, _ = _custom_bathymetry((-25, -5), (60, 70), 1.0, tmp_path)
+    csv = tmp_path / "coarse.csv"
+    df.iloc[1:].to_csv(csv, index=False)  # scattered: one point missing
+    # A 30 km grid between data rows, so no point lies within 3 grid spacings
+    with caplog.at_level(logging.WARNING):
+        grid = _custom_grid(
+            {"name": "custom", "path": csv},
+            nx=3,
+            ny=3,
+            size_x=30,
+            size_y=30,
+            center_lon=-14.5,
+            center_lat=65.5,
+            rot=0,
+        )
+    assert "farther from the nearest topography data point" in caplog.text
+    assert np.isfinite(grid.ds["h"]).all()
+
+
+def test_custom_topography_scattered_repeated_soundings(tmp_path, caplog):
+    """Repeated positions in scattered data are averaged, not rejected."""
+    df, _, _ = _custom_bathymetry((-25, -5), (60, 70), 0.25, tmp_path)
+    thinned, path = _thinned_csv(df, tmp_path)
+    repeated = tmp_path / "repeated.csv"
+    pd.concat([thinned, thinned.iloc[::50]]).to_csv(repeated, index=False)
+
+    grid = _custom_grid({"name": "custom", "path": path})
+    with caplog.at_level(logging.INFO):
+        grid_rep = _custom_grid({"name": "custom", "path": repeated})
+    assert "z is averaged over each repeated position" in caplog.text
+    npt.assert_allclose(grid_rep.ds["h"], grid.ds["h"], rtol=1e-3)

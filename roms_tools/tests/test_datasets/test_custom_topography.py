@@ -538,7 +538,8 @@ def test_netcdf_missing_coordinate_read_as_points(tmp_path, caplog):
 
 def test_netcdf_gridded_z_checked_in_subdomain(tmp_path):
     lats, lons = np.arange(10.0), np.arange(10.0)
-    z = _grid_df(lats, lons)["z"].to_numpy().reshape(10, 10)
+    # A copy: pandas 3 returns a read-only view
+    z = _grid_df(lats, lons)["z"].to_numpy(copy=True).reshape(10, 10)
     z[:3, :3] = NODATA_MARKER
     ds = xr.Dataset({"z": (("lat", "lon"), z)}, coords={"lat": lats, "lon": lons})
     data = load_custom_topography(_write_nc(tmp_path, ds))

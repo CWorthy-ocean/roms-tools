@@ -99,7 +99,9 @@ class Grid:
             slower and warns where the points are sparse. Missing ``z`` is dropped, and
             ``z`` is averaged over repeated positions. Grid points outside the area the
             points cover, such as land, take the depth of the nearest point, so the
-            points need to cover only the water.
+            points need to cover only the water. Water grid points outside the points'
+            lat/lon extent and more than 4 grid spacings from the nearest point raise
+            an error.
 
         - "path" (Union[str, Path, List[Union[str, Path]]]): The path to the raw data file. Can be a string or a Path object.
 

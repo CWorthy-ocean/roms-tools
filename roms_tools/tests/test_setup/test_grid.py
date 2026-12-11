@@ -1699,6 +1699,39 @@ def test_custom_topography_scattered_water_only(tmp_path, caplog, scattered):
     )
 
 
+@pytest.mark.parametrize(("cells_short", "raises"), [(2, False), (10, True)])
+def test_custom_topography_scattered_water_beyond_extent(
+    tmp_path, caplog, cells_short, raises
+):
+    """Water beyond the extent of scattered points raises unless it is near them.
+
+    The points stop ``cells_short`` grid spacings short of the east edge of an
+    open-ocean grid. Up to 4 grid spacings of water are filled from the nearest
+    point, as where the points and the mask trace a coast differently; beyond that,
+    the depth would be made up, so it raises.
+    """
+    kwargs = {"nx": 20, "ny": 20, "size_x": 200, "size_y": 200}
+    kwargs.update({"center_lon": -140, "center_lat": 10, "rot": 0})
+    east_edge = float(_custom_grid(None, **kwargs).ds["lon_rho"].max()) - 360
+    spacing_deg = 10 / (111.32 * np.cos(np.radians(10)))
+    lons = np.arange(-142, east_edge - cells_short * spacing_deg, 0.05)
+    lats = np.arange(8, 12, 0.05)
+    lon2d, lat2d = np.meshgrid(lons, lats)
+    z = -4000 - 200 * np.sin(np.radians(20 * lon2d)) * np.cos(np.radians(20 * lat2d))
+    df = pd.DataFrame({"lat": lat2d.ravel(), "lon": lon2d.ravel(), "z": z.ravel()})
+    scattered = tmp_path / "scattered.csv"
+    df.iloc[1:].to_csv(scattered, index=False)
+    source = {"name": "custom", "path": scattered}
+    if raises:
+        with pytest.raises(ValueError, match="lie outside the lat/lon extent"):
+            _custom_grid(source, **kwargs)
+    else:
+        with caplog.at_level(logging.WARNING):
+            grid = _custom_grid(source, **kwargs)
+        assert "lie outside the area covered" in caplog.text
+        assert np.isfinite(grid.ds["h"]).all()
+
+
 def test_custom_topography_scattered_across_seam(tmp_path, caplog, monkeypatch):
     """Global scattered points are interpolated across the longitude seam.
 

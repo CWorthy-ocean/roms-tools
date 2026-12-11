@@ -33,6 +33,12 @@ from roms_tools.setup.utils import (
 # points.
 BUFFER_POINTS = 3
 
+# Water grid points may lie outside the lat/lon extent of scattered points by up to
+# this many local grid spacings from the nearest point, as where the ROMS mask and
+# the points trace the coast slightly differently; farther out is an error. The
+# Grid docstring states this number.
+EXTENT_TOLERANCE_SPACINGS = 4
+
 
 def add_topography(
     ds,
@@ -252,8 +258,10 @@ def _make_raw_topography_from_points(
     Grid points inside the area the points cover (their convex hull) are
     interpolated linearly. Grid points outside it take the depth of the nearest
     point, as gridded sources fill cells without data from the cells around them,
-    so points that cover only the water are enough. Only water grid points decide
-    how far to search for points and are counted in the warnings.
+    so points that cover only the water are enough. Water grid points must lie
+    within the points' lat/lon extent, or within ``EXTENT_TOLERANCE_SPACINGS``
+    grid spacings of the nearest point. Only water grid points decide how far to
+    search for points and are counted in the warnings.
 
     Parameters
     ----------
@@ -278,8 +286,9 @@ def _make_raw_topography_from_points(
     Raises
     ------
     ValueError
-        If fewer than three data points lie near the grid domain, they do not span
-        an area, or no water grid point lies inside the area they cover.
+        If fewer than three data points lie near the grid domain, water grid points
+        lie well outside their lat/lon extent, they do not span an area, or no
+        water grid point lies inside the area they cover.
     """
     tlat = target_coords["lat"]
     tlon = target_coords["lon"]
@@ -332,6 +341,9 @@ def _make_raw_topography_from_points(
             "The custom topography data does not cover the grid domain: fewer than 3 "
             "data points lie near it."
         )
+    _check_water_within_extent(
+        data.lat, lon, tlat_values, tlon_values, water, dist, spacing
+    )
 
     if verbose:
         start_time = time.time()
@@ -369,6 +381,67 @@ def _make_raw_topography_from_points(
 
     # flip sign so that bathymetry is positive
     return -tlat.copy(data=z)
+
+
+def _check_water_within_extent(
+    lat: np.ndarray,
+    lon: np.ndarray,
+    tlat: np.ndarray,
+    tlon: np.ndarray,
+    water: np.ndarray,
+    dist: np.ndarray,
+    spacing: np.ndarray,
+) -> None:
+    """Raise if water grid points lie well outside the lat/lon extent of the points.
+
+    Beyond that extent, the nearest point can be arbitrarily far away, so filling
+    water there from it would make up the bathymetry. Water outside the extent but
+    within ``EXTENT_TOLERANCE_SPACINGS`` local grid spacings of the nearest point,
+    land outside the extent, and gaps inside it are filled from the nearest point.
+
+    Parameters
+    ----------
+    lat, lon : np.ndarray
+        Point latitudes and longitudes in degrees, the longitudes in the same
+        360-degree window as ``tlon``.
+    tlat, tlon : np.ndarray
+        Target latitudes and longitudes in degrees.
+    water : np.ndarray
+        Boolean mask of the water grid points.
+    dist : np.ndarray
+        Distance in meters from each grid point to the nearest point.
+    spacing : np.ndarray
+        Local grid spacing in meters.
+
+    Raises
+    ------
+    ValueError
+        If any such water grid point lies outside the extent.
+    """
+    lat_min, lat_max = float(lat.min()), float(lat.max())
+    lon_min, lon_max = float(lon.min()), float(lon.max())
+    beyond = (
+        water
+        & ((tlat < lat_min) | (tlat > lat_max) | (tlon < lon_min) | (tlon > lon_max))
+        & (dist > EXTENT_TOLERANCE_SPACINGS * spacing)
+    )
+    n_beyond = int(beyond.sum())
+    if n_beyond:
+
+        def wrap(x: float) -> float:
+            return (x + 180) % 360 - 180
+
+        raise ValueError(
+            "The custom topography data does not cover the grid domain: "
+            f"{n_beyond} of {int(water.sum())} water grid points lie outside the "
+            f"lat/lon extent of the topography points (lat {lat_min:.2f} to "
+            f"{lat_max:.2f}, lon {wrap(lon_min):.2f} to {wrap(lon_max):.2f}) and more "
+            f"than {EXTENT_TOLERANCE_SPACINGS} grid spacings from the nearest point "
+            f"(up to {float(dist[beyond].max()) / 1000:.0f} km), while the grid spans "
+            f"lat {float(tlat.min()):.2f} to {float(tlat.max()):.2f}, lon "
+            f"{wrap(float(tlon.min())):.2f} to {wrap(float(tlon.max())):.2f}. Use "
+            "data that covers all the water in the domain."
+        )
 
 
 def _warn_about_point_coverage(

@@ -803,6 +803,8 @@ class RiverForcing:
         if self.convention == "myroms":
             ds = self._to_myroms(ds)
 
+        ds.attrs["model_reference_date"] = str(self.model_reference_date)
+
         self.ds = ds
 
     def _input_checks(self):

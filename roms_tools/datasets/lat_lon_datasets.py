@@ -4537,6 +4537,17 @@ def choose_subdomain(
     else:
         subdomain[dim_names["longitude"]] = xr.where(lon < 0, lon + 360, lon)
 
+    # A target that spans (nearly) the whole circle, such as a grid around a pole,
+    # selects more than 360 degrees of a global dataset. The adjustment above then
+    # maps the buffer onto longitudes that are already present, which leaves
+    # repeated index values that interpolation rejects. Longitudes that differ by
+    # 360 degrees are periodic copies of one source column and hold the same data,
+    # so keep one copy of each longitude, in increasing order.
+    lon_values = subdomain[dim_names["longitude"]].values
+    _, first = np.unique(lon_values, return_index=True)
+    if first.size < lon_values.size:
+        subdomain = subdomain.isel({dim_names["longitude"]: first})
+
     # if subsequent operations require this entire chunk, and dask if currently used,
     # reset the chunking to load the rest of the dataset
     if unchunk_lateral_dims and dataset_using_dask(subdomain):

@@ -1225,6 +1225,31 @@ def test_choose_subdomain_respects_buffer(global_dataset, use_dask):
     assert out.longitude.max() >= 60
 
 
+def test_choose_subdomain_polar_cap_has_unique_longitudes(global_dataset, use_dask):
+    # A polar cap spans every longitude, so the buffered selection covers more than
+    # 360 degrees and must not repeat a longitude.
+    ds = global_dataset.chunk({"longitude": 50}) if use_dask else global_dataset
+    target_coords = {
+        "lat": xr.DataArray([85, 89]),
+        "lon": xr.DataArray([-179.5, 179.5]),
+        "straddle": True,
+    }
+    out = choose_subdomain(
+        ds,
+        dim_names={"latitude": "latitude", "longitude": "longitude"},
+        resolution=1.0,
+        is_global=True,
+        target_coords=target_coords,
+    )
+    lon = out.longitude.values
+    assert np.all(np.diff(lon) > 0)
+    # Each kept longitude holds the source data at the same longitude modulo 360.
+    expected = global_dataset.sel(
+        latitude=out.latitude.values, longitude=lon % 360
+    ).assign_coords(longitude=lon)
+    xr.testing.assert_equal(out.compute(), expected)
+
+
 # test get_glorys_bounds
 
 

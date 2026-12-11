@@ -1028,7 +1028,8 @@ def test_esper_construction_materializes_without_serializing(monkeypatch):
 
     def spy_set(*args, **kwargs):
         merged = {**(args[0] if args and isinstance(args[0], dict) else {}), **kwargs}
-        if merged.get("scheduler") == "synchronous":
+        # dask accepts these aliases for its synchronous scheduler
+        if merged.get("scheduler") in {"synchronous", "sync", "single-threaded"}:
             sync_sets.append(merged)
         return real_set(*args, **kwargs)
 

@@ -572,13 +572,7 @@ class ROMSOutput(ROMSDataset):
                     dims=["depth"],
                     attrs={"long_name": "Depth", "units": "m"},
                 )
-            dz = dz.astype(np.float32)
-            # Label the depth dimension with the depth values. Without this label
-            # the vertically regridded fields index "depth" by level number, and the
-            # bottom mask below would compare level numbers with ``h``.
-            if dz.ndim == 1:
-                dz = dz.assign_coords({dz.dims[0]: dz.values})
-            return dz
+            return dz.astype(np.float32)
 
         def _rotate_velocities(ds: xr.Dataset) -> xr.Dataset:
             # Use -angle here to transform model (xi/eta) → lat-lon coordinates
@@ -658,7 +652,10 @@ class ROMSOutput(ROMSDataset):
                         target_depth_coords=depth_levels,
                         mask_edges=False,
                     )
-                    ds[var] = regridded.where(regridded.depth < h)
+                    # Mask target depths at or below the seafloor. depth_levels and h
+                    # are both positive-down depths in meters, so the comparison is
+                    # between depths, whatever coordinate labels the depth axis.
+                    ds[var] = regridded.where(depth_levels < h)
                     ds[var].attrs = attrs
             ds = ds.assign_coords({"depth": depth_levels})
 

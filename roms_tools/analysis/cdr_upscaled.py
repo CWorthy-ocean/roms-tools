@@ -90,9 +90,17 @@ class UpscaledCDR:
     - ``{parent}_DIC_difference_inside_{child}``: the DIC perturbation (tonnes CO2)
       that a parent carries in the cells whose centre lies inside its child's
       interior (the child's rho points without the outermost boundary row and
-      column, extended by half a cell, following the child's orientation). The
-      child already accounts for that region, so a nonzero value indicates double
-      counting.
+      column, extended by half a cell, following the child's orientation). Under
+      one-way nesting this is perturbation the child does not contain: water that
+      left the child and moved back over its area in the parent's physics, and
+      anomaly next to the cells where the parent receives the hand-off. It is
+      counted once, in the parent, so a nonzero value is not double counting. It
+      is normally small but nonzero, and its size relative to the uptake indicates
+      how much of the uptake is subject to the parent's coarser resolution (in
+      the child this perturbation would mix into the more concentrated plume,
+      where carbonate chemistry lowers the uptake per unit). With two-way nesting, where
+      the child's boundaries carry the parent's perturbation, a nonzero value
+      would indicate double counting.
 
     Parameters
     ----------
@@ -521,7 +529,10 @@ class UpscaledCDR:
                 units="tonnes CO2",
                 description=(
                     f"DIC perturbation that {parent} carries in cells inside the "
-                    f"area of {child}; double-counted if nonzero"
+                    f"interior of {child}. Under one-way nesting this is "
+                    "perturbation the child does not contain, counted only in "
+                    "the parent; its size relative to the uptake indicates how much of "
+                    "the uptake is subject to the parent's coarser resolution."
                 ),
             )
             diagnostics[var] = out[var]

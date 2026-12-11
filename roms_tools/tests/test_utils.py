@@ -351,12 +351,15 @@ def padded_parquet_reference(tmp_path_factory) -> Path:
     """A parquet reference to three files whose partitions carry padding rows.
 
     ``kerchunk_reference`` has one chunk per variable, so its partitions are full.
-    Here ``temp`` has three chunks in a 10-row record, which is what exposes
-    fsspec's ``remote_protocol`` guess (see `_reference_protocol`). Nothing is
-    inlined (``inline_threshold=0`` in both kerchunk steps), so every chunk,
-    ``temp``'s included, is a ``[path, offset, size]`` reference read through the
-    files' filesystem. Source file ``i`` holds the value ``i`` at times ``2i`` and
-    ``2i + 1``.
+    Here every record is padded to 10 rows, which is what exposes fsspec's
+    ``remote_protocol`` guess (see `_reference_protocol`). ``inline_threshold=0``
+    makes ``temp``'s chunks ``[path, offset, size]`` references, but ``time``, the
+    joined coordinate, is still stored raw: a raw first row, then 9 padding rows.
+    That makes ``time`` the only record that can trigger the bug, since the guess
+    fails exactly when ``LazyReferenceMapper.listdir()`` yields ``time`` before
+    ``temp`` (``temp``'s first row is a real path, so it never fails). The order
+    follows ``PYTHONHASHSEED``; the test checks that precondition for each seed.
+    Source file ``i`` holds the value ``i`` at times ``2i`` and ``2i + 1``.
     """
     pytest.importorskip("kerchunk")
     pytest.importorskip("fastparquet")
@@ -408,7 +411,24 @@ def test_load_data_parquet_reference_opens_under_any_hash_seed(
 
     code = textwrap.dedent(
         f"""
+        from fsspec.implementations.reference import LazyReferenceMapper
         from roms_tools.utils import load_data
+
+        # Precondition: the reference must still be able to trigger the bug, or this
+        # test passes while testing nothing. fsspec's remote_protocol guess walks the
+        # fields in listdir() order, so ``time`` (stored raw, then padding rows) has
+        # to come first.
+        mapper = LazyReferenceMapper({str(padded_parquet_reference)!r})
+        fields = list(mapper.listdir())
+        assert fields[0] == "time", (
+            "PYTHONHASHSEED={seed}: listdir() no longer yields 'time' first: "
+            f"{{fields}}; choose seeds that do"
+        )
+        assert isinstance(mapper["time/0"], bytes), (
+            "kerchunk no longer stores 'time' raw: " + repr(mapper["time/0"])
+        )
+        assert isinstance(mapper["temp/0.0.0"], list), "temp should be path references"
+
         dims = {{"time": "time", "latitude": "lat", "longitude": "lon"}}
         for use_dask in (True, False):
             ds = load_data({str(padded_parquet_reference)!r}, dims, use_dask=use_dask)

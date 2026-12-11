@@ -351,8 +351,12 @@ def padded_parquet_reference(tmp_path_factory) -> Path:
     """A parquet reference to three files whose partitions carry padding rows.
 
     ``kerchunk_reference`` has one chunk per variable, so its partitions are full.
-    Here each variable has three chunks in a 10-row record, which is what exposes
-    fsspec's ``remote_protocol`` guess (see `_reference_protocol`).
+    Here ``temp`` has three chunks in a 10-row record, which is what exposes
+    fsspec's ``remote_protocol`` guess (see `_reference_protocol`). Nothing is
+    inlined (``inline_threshold=0`` in both kerchunk steps), so every chunk,
+    ``temp``'s included, is a ``[path, offset, size]`` reference read through the
+    files' filesystem. Source file ``i`` holds the value ``i`` at times ``2i`` and
+    ``2i + 1``.
     """
     pytest.importorskip("kerchunk")
     pytest.importorskip("fastparquet")
@@ -375,7 +379,7 @@ def padded_parquet_reference(tmp_path_factory) -> Path:
         src.to_netcdf(nc, engine="h5netcdf")
         refs.append(SingleHdf5ToZarr(str(nc), inline_threshold=0).translate())
     combined = MultiZarrToZarr(
-        refs, concat_dims=["time"], identical_dims=["lat", "lon"]
+        refs, concat_dims=["time"], identical_dims=["lat", "lon"], inline_threshold=0
     ).translate()
 
     # Metadata first: LazyReferenceMapper only sees a variable's .zarray once flushed.
@@ -392,7 +396,7 @@ def padded_parquet_reference(tmp_path_factory) -> Path:
     return ref
 
 
-@pytest.mark.parametrize("seed", ["0", "2", "4"])
+@pytest.mark.parametrize("seed", ["0", "16", "18"])
 def test_load_data_parquet_reference_opens_under_any_hash_seed(
     padded_parquet_reference: Path, seed: str
 ) -> None:
@@ -409,7 +413,9 @@ def test_load_data_parquet_reference_opens_under_any_hash_seed(
         for use_dask in (True, False):
             ds = load_data({str(padded_parquet_reference)!r}, dims, use_dask=use_dask)
             assert ds["temp"].sizes["time"] == 6
-            ds["temp"].load()
+            for i in range(3):
+                values = ds["temp"].isel(time=slice(2 * i, 2 * i + 2)).values
+                assert (values == i).all(), (use_dask, i, values)
         """
     )
     env = {
@@ -423,7 +429,11 @@ def test_load_data_parquet_reference_opens_under_any_hash_seed(
         ),
     }
     result = subprocess.run(
-        [sys.executable, "-c", code], env=env, capture_output=True, text=True
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
     )
     assert result.returncode == 0, result.stderr
 

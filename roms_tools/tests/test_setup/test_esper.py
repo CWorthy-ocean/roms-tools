@@ -1017,21 +1017,27 @@ def test_esper_construction_materializes_without_serializing(monkeypatch):
        compute-once cache that stops ``.save()`` from recomputing the whole
        PyESPER graph).
     """
-    import roms_tools.utils as utils_mod
+    import dask
 
-    calls = []
-    real = utils_mod.serialize_dask_and_boost_threads
+    # Spy on what the helper *does* (selects dask's synchronous scheduler), not
+    # on its name, so any path into that regime is caught however the helper was
+    # imported (`from roms_tools.utils import serialize_dask_and_boost_threads`
+    # in another module would bypass a patch on `roms_tools.utils` alone).
+    sync_sets = []
+    real_set = dask.config.set
 
-    def spy(serialize):
-        calls.append(serialize)
-        return real(serialize)
+    def spy_set(*args, **kwargs):
+        merged = {**(args[0] if args and isinstance(args[0], dict) else {}), **kwargs}
+        if merged.get("scheduler") == "synchronous":
+            sync_sets.append(merged)
+        return real_set(*args, **kwargs)
 
-    monkeypatch.setattr(utils_mod, "serialize_dask_and_boost_threads", spy)
+    monkeypatch.setattr(dask.config, "set", spy_set)
 
     # use_dask=True: with numpy-backed data the "not lazy" check below would pass
     # even if materialize_before_check stopped caching.
     phys = _small_physics_ic(use_dask=True)
-    calls.clear()  # ignore whatever physics's own (non-ESPER) construction triggered
+    sync_sets.clear()  # ignore whatever physics's own (non-ESPER) construction triggered
 
     esper = InitialConditionsSource(
         grid=_small_grid(),
@@ -1042,11 +1048,12 @@ def test_esper_construction_materializes_without_serializing(monkeypatch):
         use_dask=True,
     )
     assert esper._is_esper_source is True
-    # No construction path calls the helper at all now, so `calls` is normally
-    # empty; the check guards against one turning the serialized regime back on.
-    assert True not in calls, (
-        "construction entered serialize_dask_and_boost_threads(True) -- nothing "
-        "should turn the serialized regime on automatically any more"
+    # No construction path selects the synchronous scheduler any more; this
+    # guards against one turning the serialized regime back on.
+    assert not sync_sets, (
+        "construction selected dask's synchronous scheduler (entered "
+        "serialize_dask_and_boost_threads(True)) -- nothing should turn the "
+        "serialized regime on automatically any more"
     )
     for var_name in esper.ds.data_vars:
         assert not hasattr(esper.ds[var_name].data, "dask"), (

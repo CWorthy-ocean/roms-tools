@@ -887,6 +887,10 @@ def test_initial_conditions_merge_combines_physics_and_bgc(use_dask):
         expected = xr.merge(
             [phys.ds, esper.ds], compat="override", combine_attrs="override"
         )
+        # merge() also records the contributing bgc sources, which the physics
+        # attrs taken by `combine_attrs="override"` do not carry.
+        assert merged.attrs["bgc_sources"] == "ESPER"
+        expected.attrs["bgc_sources"] = "ESPER"
         xr.testing.assert_identical(merged, expected)
 
         # Accepts a bare object, not just a list.
@@ -1013,7 +1017,6 @@ def test_esper_construction_materializes_without_serializing(monkeypatch):
        compute-once cache that stops ``.save()`` from recomputing the whole
        PyESPER graph).
     """
-    import roms_tools.setup.utils as setup_utils_mod
     import roms_tools.utils as utils_mod
 
     calls = []
@@ -1023,12 +1026,11 @@ def test_esper_construction_materializes_without_serializing(monkeypatch):
         calls.append(serialize)
         return real(serialize)
 
-    # Patch both the defining module and the name `setup/utils.py` imported,
-    # since the latter is what nan_check_batch/materialize_before_check call.
     monkeypatch.setattr(utils_mod, "serialize_dask_and_boost_threads", spy)
-    monkeypatch.setattr(setup_utils_mod, "serialize_dask_and_boost_threads", spy)
 
-    phys = _small_physics_ic()
+    # use_dask=True: with numpy-backed data the "not lazy" check below would pass
+    # even if materialize_before_check stopped caching.
+    phys = _small_physics_ic(use_dask=True)
     calls.clear()  # ignore whatever physics's own (non-ESPER) construction triggered
 
     esper = InitialConditionsSource(
@@ -1037,10 +1039,11 @@ def test_esper_construction_materializes_without_serializing(monkeypatch):
         type="bgc",
         source={"name": "ESPER", "path": _PYESPER_PATH},
         physics_forcing=phys,
-        use_dask=False,
+        use_dask=True,
     )
     assert esper._is_esper_source is True
-    assert calls, "construction never reached the compute paths under test"
+    # No construction path calls the helper at all now, so `calls` is normally
+    # empty; the check guards against one turning the serialized regime back on.
     assert True not in calls, (
         "construction entered serialize_dask_and_boost_threads(True) -- nothing "
         "should turn the serialized regime on automatically any more"

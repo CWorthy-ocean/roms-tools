@@ -4242,8 +4242,9 @@ def choose_subdomain(
     # A target that spans (nearly) the whole circle, such as a grid around a pole,
     # selects more than 360 degrees of a global dataset. The adjustment above then
     # maps the buffer onto longitudes that are already present, which leaves
-    # repeated index values that interpolation rejects. Keep the first copy of each
-    # longitude (the copies hold the same data), in increasing order.
+    # repeated index values that interpolation rejects. Longitudes that differ by
+    # 360 degrees are periodic copies of one source column and hold the same data,
+    # so keep one copy of each longitude, in increasing order.
     lon_values = subdomain[dim_names["longitude"]].values
     _, first = np.unique(lon_values, return_index=True)
     if first.size < lon_values.size:

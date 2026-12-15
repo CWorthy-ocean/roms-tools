@@ -11,9 +11,11 @@ import numpy.testing as npt
 import pandas as pd
 import pytest
 import xarray as xr
+from matplotlib.collections import PathCollection, QuadMesh
 from scipy.ndimage import label
 from shapely.geometry import box
 
+import roms_tools.plot
 from conftest import calculate_file_hash
 from roms_tools import Grid
 from roms_tools.constants import (
@@ -1799,3 +1801,91 @@ def test_custom_topography_scattered_scaled_at_high_latitude():
     h = _make_raw_topography_from_points(points, target_coords, spacing).values
     rms = np.sqrt(np.mean((-h - depth(tlat, tlon)) ** 2))
     assert rms < 55
+
+
+def _compare_axes(grid, **kwargs):
+    """Run plot_compare and return its data and grid panels."""
+    plt.close("all")
+    grid.plot_compare(**kwargs)
+    ax_data, ax_grid = plt.gcf().axes[:2]
+    return ax_data, ax_grid
+
+
+@pytest.mark.parametrize("include_data_points", [False, True])
+@pytest.mark.parametrize("fmt", ["gridded_csv", "gridded_netcdf", "scattered"])
+def test_custom_topography_plot_compare(tmp_path, fmt, include_data_points):
+    """Both panels show the grid's own map extent and share one color scale."""
+    df, csv, nc = _custom_bathymetry((-25, -5), (60, 70), 0.25, tmp_path)
+    path = {"gridded_csv": csv, "gridded_netcdf": nc}.get(fmt)
+    if fmt == "scattered":
+        path = tmp_path / "thinned.csv"
+        df[np.random.default_rng(0).random(len(df)) > 0.1].to_csv(path, index=False)
+    grid = _custom_grid({"name": "custom", "path": path})
+
+    plt.close("all")
+    grid.plot()
+    grid_xlim, grid_ylim = plt.gcf().axes[0].get_xlim(), plt.gcf().axes[0].get_ylim()
+
+    save_path = tmp_path / "compare.png"
+    ax_data, ax_grid = _compare_axes(
+        grid, include_data_points=include_data_points, save_path=str(save_path)
+    )
+    assert save_path.exists()
+    # The data around the grid, and the data points, do not widen either panel
+    for ax in (ax_data, ax_grid):
+        npt.assert_allclose(ax.get_xlim(), grid_xlim)
+        npt.assert_allclose(ax.get_ylim(), grid_ylim)
+
+    data_type = QuadMesh if fmt.startswith("gridded") else PathCollection
+    (data_artist,) = [c for c in ax_data.collections if isinstance(c, data_type)]
+    (h_mesh,) = [c for c in ax_grid.collections if isinstance(c, QuadMesh)]
+    assert data_artist.norm.vmin == h_mesh.norm.vmin
+    assert data_artist.norm.vmax == h_mesh.norm.vmax
+    points = [c for c in ax_grid.collections if isinstance(c, PathCollection)]
+    assert len(points) == int(include_data_points)
+    plt.close("all")
+
+
+@pytest.mark.parametrize("fmt", ["gridded", "scattered"])
+def test_custom_topography_plot_compare_thins_many_points(tmp_path, monkeypatch, fmt):
+    """More points than MAX_COMPARISON_POINTS are thinned, and the title says so."""
+    df, csv, _ = _custom_bathymetry((-25, -5), (60, 70), 0.25, tmp_path)
+    path = csv
+    if fmt == "scattered":
+        path = tmp_path / "thinned.csv"
+        df[np.random.default_rng(0).random(len(df)) > 0.1].to_csv(path, index=False)
+    grid = _custom_grid({"name": "custom", "path": path})
+    monkeypatch.setattr(roms_tools.plot, "MAX_COMPARISON_POINTS", 200)
+
+    ax_data, ax_grid = _compare_axes(grid, include_data_points=True)
+    assert "every" in ax_data.get_title()
+    (points,) = [c for c in ax_grid.collections if isinstance(c, PathCollection)]
+    assert 0 < len(points.get_offsets()) <= 200
+    plt.close("all")
+
+
+def test_plot_compare_needs_custom_topography(tmp_path):
+    _, _, nc = _custom_bathymetry((-25, -5), (60, 70), 0.25, tmp_path)
+    grid = _custom_grid({"name": "SRTM15", "path": nc})
+    with pytest.raises(ValueError, match='topography_source name "custom"'):
+        grid.plot_compare()
+
+
+def test_custom_topography_plot_compare_grays_only_land(tmp_path):
+    """Only land is gray on the data panel, also where water lies off the color scale.
+
+    On a rotated grid, the data panel shows water outside the grid's lat/lon box,
+    which can lie outside the color scale; it is clipped, not drawn as land.
+    """
+    df, _, _ = _custom_bathymetry((-25, -5), (60, 70), 0.25, tmp_path)
+    island = (df["lon"].sub(-15).abs() <= 0.5) & (df["lat"].sub(65).abs() <= 0.25)
+    df.loc[island, "z"] = 100.0
+    path = tmp_path / "island.csv"
+    df.to_csv(path, index=False)
+    grid = _custom_grid({"name": "custom", "path": path})
+
+    ax_data, _ = _compare_axes(grid)
+    (mesh,) = [c for c in ax_data.collections if isinstance(c, QuadMesh)]
+    gray = np.ma.count_masked(np.ma.masked_invalid(mesh.get_array()))
+    assert gray == island.sum()
+    plt.close("all")

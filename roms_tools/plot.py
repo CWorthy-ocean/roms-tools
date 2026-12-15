@@ -24,6 +24,10 @@ LABEL_COLOR = "k"
 LABEL_SZ = 10
 FONT_SZ = 10
 
+# Most data points plot_topography_comparison draws; more are thinned evenly, and
+# the panel's title says so.
+MAX_COMPARISON_POINTS = 1_000_000
+
 
 def _add_gridlines(ax: Axes) -> None:
     """Add styled gridlines with latitude and longitude labels to the plot.
@@ -481,6 +485,137 @@ def line_plot(
 
     if ax is None:
         return fig
+
+
+def plot_topography_comparison(
+    data_z: xr.DataArray,
+    grid_ds: xr.Dataset,
+    data_name: str,
+    include_data_points: bool = False,
+    save_path: str | None = None,
+) -> None:
+    """Plot topography data beside the grid's bathymetry, with the same map extent.
+
+    The left panel shows the data at its own positions, and the right panel the
+    bathymetry ``h`` on the grid. Both panels show the right panel's extent and
+    share one color scale of depth; land, and data cells without a depth, are gray.
+
+    Parameters
+    ----------
+    data_z : xr.DataArray
+        Elevation in meters (negative below sea level) with ``lat`` and ``lon``
+        coordinates in degrees: on (lat, lon) for gridded data, or on ``point`` for
+        scattered points. More than ``MAX_COMPARISON_POINTS`` points are thinned
+        evenly.
+    grid_ds : xr.Dataset
+        The grid dataset, with ``h``, the rho-point coordinates and mask, and the
+        ``straddle`` attribute.
+    data_name : str
+        Name of the data, for the left panel's title.
+    include_data_points : bool, optional
+        If True, mark the position of each data point on the right panel. Default
+        is False.
+    save_path : str, optional
+        File path to save the plot. If None, the plot is shown interactively.
+        Default is None.
+    """
+    prepared = prepare_field_for_plot(
+        field=grid_ds["h"], grid_ds=grid_ds, cmap_name="YlGnBu"
+    )
+    h = prepared.field
+
+    depth = -data_z
+    gridded = depth.ndim == 2
+    n_points = depth.size
+    stride = int(np.ceil(n_points / MAX_COMPARISON_POINTS))
+    if gridded:
+        step = int(np.ceil(np.sqrt(stride)))
+        thinned = f", every {step}th row and column shown" if step > 1 else ""
+        data_title = f"{depth.sizes['lat']} x {depth.sizes['lon']} grid{thinned}"
+        depth = depth.isel(lat=slice(None, None, step), lon=slice(None, None, step))
+        lon, lat = np.meshgrid(depth.lon.values, depth.lat.values)
+    else:
+        depth = depth.isel(point=slice(None, None, stride))
+        lon, lat = depth.lon.values, depth.lat.values
+        thinned = f", every {stride}th shown" if stride > 1 else ""
+        data_title = f"{n_points:,} points{thinned}"
+
+    # Data at or above sea level is land: gray, like the land in the grid and the
+    # cells without data. The color scale runs over the water in the grid and in
+    # the data inside the grid's lat/lon box; the data around it is cut off.
+    values = np.where(depth.values > 0, depth.values, np.nan)
+    lon_min, lon_max = float(h.lon.min()), float(h.lon.max())
+    in_box = (
+        (lat >= float(h.lat.min()))
+        & (lat <= float(h.lat.max()))
+        & ((lon - lon_min) % 360 <= lon_max - lon_min)
+    )
+    shown = values[in_box & np.isfinite(values)]
+    vmin = min(float(h.min()), float(shown.min(initial=np.inf)))
+    vmax = max(float(h.max()), float(shown.max(initial=-np.inf)))
+    kwargs = {"cmap": prepared.kwargs["cmap"], "vmin": vmin, "vmax": vmax}
+    water = values[np.isfinite(values)]
+    below = bool(water.min(initial=np.inf) < vmin)
+    above = bool(water.max(initial=-np.inf) > vmax)
+    extend = ("neither", "min", "max", "both")[below + 2 * above]
+    # Markers fill the panel for many points and stay visible for few
+    n_shown = lon.size
+    marker_size = float(np.clip(100_000 / n_shown, 1, 20))
+    point_size = float(np.clip(2_000 / n_shown, 0.05, 4))
+
+    trans = get_projection(h.lon, h.lat)
+    fig, (ax_data, ax_grid) = plt.subplots(
+        1, 2, layout="constrained", subplot_kw={"projection": trans}
+    )
+    result = plot_2d_horizontal_field(
+        field=h,
+        title="Grid bathymetry h",
+        add_colorbar=False,
+        kwargs=kwargs,
+        ax=ax_grid,
+        return_mesh=True,
+    )
+    mesh = cast(tuple[Figure | None, Axes, QuadMesh], result)[2]
+    xlim, ylim = ax_grid.get_xlim(), ax_grid.get_ylim()
+
+    proj = ccrs.PlateCarree()
+    if gridded:
+        ax_data.pcolormesh(lon, lat, values, transform=proj, **kwargs)
+    else:
+        ax_data.scatter(
+            lon,
+            lat,
+            c=values,
+            s=marker_size,
+            linewidths=0,
+            transform=proj,
+            plotnonfinite=True,
+            rasterized=True,
+            **kwargs,
+        )
+    _add_boundary_to_ax(ax_data, h.lon, h.lat, trans)
+    _add_gridlines(ax_data)
+    ax_data.set_title(f"Topography data: {data_name}\n{data_title}")
+
+    if include_data_points:
+        ax_grid.scatter(
+            lon,
+            lat,
+            s=point_size,
+            c="k",
+            linewidths=0,
+            transform=proj,
+            rasterized=True,
+        )
+        ax_grid.set_title("Grid bathymetry h, with the data points")
+
+    for ax in (ax_data, ax_grid):
+        ax.set_xlim(xlim)
+        ax.set_ylim(ylim)
+    fig.colorbar(mesh, ax=[ax_data, ax_grid], label="Depth [m]", extend=extend)
+
+    if save_path:
+        plt.savefig(save_path, dpi=300, bbox_inches="tight")
 
 
 def _get_edge(

@@ -5,7 +5,7 @@ import os
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 import numpy as np
 import xarray as xr
@@ -20,9 +20,9 @@ from roms_tools.constants import (
     Convention,
     validate_convention,
 )
-from roms_tools.plot import plot
+from roms_tools.plot import plot, plot_topography_comparison
 from roms_tools.setup.mask import add_mask, add_velocity_masks
-from roms_tools.setup.topography import add_topography
+from roms_tools.setup.topography import add_topography, custom_topography_near_grid
 from roms_tools.setup.utils import (
     Timed,
     extract_single_value,
@@ -80,7 +80,7 @@ class Grid:
         Dictionary specifying the source of the topography data:
 
         - "name" (str): The name of the topography data source (e.g., "SRTM15", "custom").
-          With "custom", ``path`` is your own topography file:
+          With "custom", ``path`` is user-provided topography file:
 
           - A CSV file (``.csv``) has a header row naming the columns ``lat``, ``lon``,
             and ``z``, in any order. Other columns are ignored.
@@ -696,6 +696,57 @@ class Grid:
             with_dim_names=with_dim_names,
             save_path=save_path,
             cmap_name="YlGnBu",
+        )
+
+    def plot_compare(
+        self, include_data_points: bool = False, save_path: str | None = None
+    ) -> None:
+        """Plot custom topography data beside the grid's bathymetry.
+
+        Only for a grid whose topography comes from the user-provided data file
+        (``topography_source={"name": "custom", ...}``), which is read again. The
+        left panel shows the data at its own positions: a map for gridded data, dots
+        for scattered points. The right panel shows the bathymetry ``h`` on the grid, as
+        :meth:`plot` does. Both panels show the grid's extent and share one color
+        scale of depth; land, and data cells without a depth, are gray. More than a
+        million data points are thinned evenly for the plot, as the left panel's
+        title then says.
+
+        Parameters
+        ----------
+        include_data_points : bool, optional
+            If True, mark the position of each data point on the right panel, to
+            show where the bathymetry was interpolated or filled between points.
+            Default is False.
+        save_path : str, optional
+            Path to save the generated plot. If None, the plot is shown
+            interactively. Default is None.
+
+        Raises
+        ------
+        ValueError
+            If the grid's topography does not come from a custom file.
+        """
+        source = self.topography_source or {}
+        if source.get("name") != "custom":
+            raise ValueError(
+                "plot_compare needs a grid whose topography comes from a custom data file "
+                f'(topography_source name "custom"), but this grid uses '
+                f'"{source.get("name")}".'
+            )
+        data_z = custom_topography_near_grid(
+            source,
+            get_target_coords(self),
+            grid_spacing=np.sqrt(1 / self.ds["pm"] / self.ds["pn"]),
+        )
+        # A custom source has a single path
+        path = cast(str | Path, source["path"])
+        plot_topography_comparison(
+            data_z,
+            self.ds,
+            data_name=Path(path).name,
+            include_data_points=include_data_points,
+            save_path=save_path,
         )
 
     def plot_vertical_coordinate(

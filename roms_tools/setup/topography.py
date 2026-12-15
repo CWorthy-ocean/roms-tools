@@ -299,12 +299,7 @@ def _make_raw_topography_from_points(
         water[:] = True
     spacing = grid_spacing.values
 
-    # Wrap the point longitudes into the 360-degree window centred on the grid, so
-    # that points on both sides of a longitude seam lie next to each other.
-    offset = (float(tlon_values.min()) + float(tlon_values.max())) / 2 - 180
-    lon = data.lon - offset
-    np.mod(lon, 360, out=lon)
-    lon += offset
+    lon = _wrap_to_grid_window(data.lon, tlon_values)
 
     if verbose:
         start_time = time.time()
@@ -482,6 +477,67 @@ def _warn_about_point_coverage(
             "is linearly interpolated between distant points and may be inaccurate; "
             "consider denser data."
         )
+
+
+def custom_topography_near_grid(
+    topography_source: dict, target_coords: dict, grid_spacing: xr.DataArray
+) -> xr.DataArray:
+    """Read the custom topography data in and around the grid domain, for plotting.
+
+    Parameters
+    ----------
+    topography_source : dict
+        The topography source, with ``"name"`` ``"custom"`` and ``"path"``.
+    target_coords : dict
+        Target coordinates, as for :func:`add_topography`.
+    grid_spacing : xr.DataArray
+        Local grid spacing in meters on (eta_rho, xi_rho).
+
+    Returns
+    -------
+    xr.DataArray
+        Elevation ``z`` in meters with ``lat`` and ``lon`` coordinates in degrees:
+        on (lat, lon) for gridded data, or on ``point`` for scattered points, with
+        the longitudes in the same 360-degree window as the grid's.
+    """
+    data = load_custom_topography(topography_source["path"])
+    if isinstance(data, ScatteredTopography):
+        tlat, tlon = target_coords["lat"].values, target_coords["lon"].values
+        lon = _wrap_to_grid_window(data.lon, tlon)
+        buffer = BUFFER_POINTS * float(grid_spacing.max())
+        keep = _points_near_grid(data.lat, lon, tlat, tlon, buffer)
+        return xr.DataArray(
+            data.z[keep],
+            dims="point",
+            coords={"lat": ("point", data.lat[keep]), "lon": ("point", lon[keep])},
+        )
+    # A CustomTopographyDataset names its dimensions lat and lon.
+    data.choose_subdomain(target_coords, buffer_points=BUFFER_POINTS)
+    return data.ds[data.var_names["topo"]]
+
+
+def _wrap_to_grid_window(lon: np.ndarray, tlon: np.ndarray) -> np.ndarray:
+    """Wrap longitudes into the 360-degree window centred on the grid.
+
+    Points on both sides of a longitude seam then lie next to each other.
+
+    Parameters
+    ----------
+    lon : np.ndarray
+        Longitudes in degrees.
+    tlon : np.ndarray
+        Target longitudes in degrees, without a jump at a seam.
+
+    Returns
+    -------
+    np.ndarray
+        The wrapped longitudes, a new array.
+    """
+    offset = (float(tlon.min()) + float(tlon.max())) / 2 - 180
+    wrapped = lon - offset
+    np.mod(wrapped, 360, out=wrapped)
+    wrapped += offset
+    return wrapped
 
 
 def _points_near_grid(

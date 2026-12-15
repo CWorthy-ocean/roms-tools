@@ -887,6 +887,10 @@ def test_initial_conditions_merge_combines_physics_and_bgc(use_dask):
         expected = xr.merge(
             [phys.ds, esper.ds], compat="override", combine_attrs="override"
         )
+        # merge() also records the contributing bgc sources, which the physics
+        # attrs taken by `combine_attrs="override"` do not carry.
+        assert merged.attrs["bgc_sources"] == "ESPER"
+        expected.attrs["bgc_sources"] = "ESPER"
         xr.testing.assert_identical(merged, expected)
 
         # Accepts a bare object, not just a list.
@@ -1013,23 +1017,28 @@ def test_esper_construction_materializes_without_serializing(monkeypatch):
        compute-once cache that stops ``.save()`` from recomputing the whole
        PyESPER graph).
     """
-    import roms_tools.setup.utils as setup_utils_mod
-    import roms_tools.utils as utils_mod
+    import dask
 
-    calls = []
-    real = utils_mod.serialize_dask_and_boost_threads
+    # Spy on what the helper *does* (selects dask's synchronous scheduler), not
+    # on its name, so any path into that regime is caught however the helper was
+    # imported (`from roms_tools.utils import serialize_dask_and_boost_threads`
+    # in another module would bypass a patch on `roms_tools.utils` alone).
+    sync_sets = []
+    real_set = dask.config.set
 
-    def spy(serialize):
-        calls.append(serialize)
-        return real(serialize)
+    def spy_set(*args, **kwargs):
+        merged = {**(args[0] if args and isinstance(args[0], dict) else {}), **kwargs}
+        # dask accepts these aliases for its synchronous scheduler
+        if merged.get("scheduler") in {"synchronous", "sync", "single-threaded"}:
+            sync_sets.append(merged)
+        return real_set(*args, **kwargs)
 
-    # Patch both the defining module and the name `setup/utils.py` imported,
-    # since the latter is what nan_check_batch/materialize_before_check call.
-    monkeypatch.setattr(utils_mod, "serialize_dask_and_boost_threads", spy)
-    monkeypatch.setattr(setup_utils_mod, "serialize_dask_and_boost_threads", spy)
+    monkeypatch.setattr(dask.config, "set", spy_set)
 
-    phys = _small_physics_ic()
-    calls.clear()  # ignore whatever physics's own (non-ESPER) construction triggered
+    # use_dask=True: with numpy-backed data the "not lazy" check below would pass
+    # even if materialize_before_check stopped caching.
+    phys = _small_physics_ic(use_dask=True)
+    sync_sets.clear()  # ignore whatever physics's own (non-ESPER) construction triggered
 
     esper = InitialConditionsSource(
         grid=_small_grid(),
@@ -1037,13 +1046,15 @@ def test_esper_construction_materializes_without_serializing(monkeypatch):
         type="bgc",
         source={"name": "ESPER", "path": _PYESPER_PATH},
         physics_forcing=phys,
-        use_dask=False,
+        use_dask=True,
     )
     assert esper._is_esper_source is True
-    assert calls, "construction never reached the compute paths under test"
-    assert True not in calls, (
-        "construction entered serialize_dask_and_boost_threads(True) -- nothing "
-        "should turn the serialized regime on automatically any more"
+    # No construction path selects the synchronous scheduler any more; this
+    # guards against one turning the serialized regime back on.
+    assert not sync_sets, (
+        "construction selected dask's synchronous scheduler (entered "
+        "serialize_dask_and_boost_threads(True)) -- nothing should turn the "
+        "serialized regime on automatically any more"
     )
     for var_name in esper.ds.data_vars:
         assert not hasattr(esper.ds[var_name].data, "dask"), (

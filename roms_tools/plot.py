@@ -561,7 +561,7 @@ def plot_topography_comparison(
     # Markers fill the panel for many points and stay visible for few
     n_shown = lon.size
     marker_size = float(np.clip(100_000 / n_shown, 1, 20))
-    point_size = float(np.clip(2_000 / n_shown, 0.05, 4))
+    point_size = float(np.clip(2_000 / n_shown, 0.2, 4))
 
     trans = get_projection(h.lon, h.lat)
     fig, (ax_data, ax_grid) = plt.subplots(

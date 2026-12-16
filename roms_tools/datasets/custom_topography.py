@@ -500,9 +500,7 @@ def load_custom_topography(
     logging.warning(
         f"The {n_points} points in {path} do not form a complete regular lat/lon "
         f"grid ({n_lat} unique lats x {n_lon} unique lons, but {found}), so they "
-        "will be interpolated as scattered points, which may be slow for many points. "
-        "If the data is meant to be gridded, every lat/lon pair must appear exactly "
-        "once with identical coordinate values."
+        "will be interpolated as scattered points, which may be slow for many points."
     )
     has_z = ~np.isnan(z)  # the points _drop_missing keeps, in the same order
     points = _drop_missing(path, points, ("z",))

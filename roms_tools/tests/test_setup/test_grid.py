@@ -1501,11 +1501,15 @@ def test_custom_topography_sparse_scattered_warns(tmp_path, caplog):
     )
     csv = tmp_path / "sparse.csv"
     df.to_csv(csv, index=False)
+    # Points about 66 km apart on a 15 km grid: sparser than 2 grid spacings
     with caplog.at_level(logging.WARNING):
         _custom_grid(
-            {"name": "custom", "path": csv}, nx=6, ny=6, size_x=300, size_y=300
+            {"name": "custom", "path": csv}, nx=20, ny=20, size_x=300, size_y=300
         )
-    assert "farther from the nearest topography data point" in caplog.text
+    assert (
+        "farther from the nearest point of the custom scattered data provided"
+        in caplog.text
+    )
 
 
 @pytest.mark.parametrize("scattered", [False, True])
@@ -1533,8 +1537,12 @@ def test_custom_topography_roundtrip_yaml(tmp_path, as_path):
 
 
 @pytest.mark.parametrize("fmt", ["csv", "nc"])
-def test_custom_topography_nan_land_matches_emod(tmp_path, caplog, fmt):
+def test_custom_topography_nan_land_matches_emod(tmp_path, caplog, monkeypatch, fmt):
     """Gridded data with NaN over land is filled like EMOD data and warns."""
+    import roms_tools.setup.topography as topography
+
+    # EMOD reads 3 cells around the grid; read the same area, so the fill is the same
+    monkeypatch.setattr(topography, "CUSTOM_BUFFER_POINTS", topography.BUFFER_POINTS)
     lons = np.arange(-25, -5 + 0.125, 0.25)
     lats = np.arange(60, 70 + 0.125, 0.25)
     lon2d, lat2d = np.meshgrid(lons, lats)
@@ -1588,9 +1596,42 @@ def test_custom_topography_nan_only_away_from_domain(tmp_path, caplog):
 
 
 def test_custom_topography_no_valid_data_over_domain(tmp_path):
-    csv = _nan_box_csv(tmp_path, (62, 68), (-24, -6))
+    """No valid z within 5 cells of the grid raises; the nearest is 8 cells away."""
+    csv = _nan_box_csv(tmp_path, (61, 69), (-24, -6))
     with pytest.raises(ValueError, match="no valid values in or around the grid"):
         _custom_grid({"name": "custom", "path": csv})
+
+
+def test_custom_topography_gridded_reads_five_cells_around_grid(tmp_path, monkeypatch):
+    """Valid z 4.4 cells from the grid is used; with 3 cells there would be none."""
+    import roms_tools.setup.topography as topography
+
+    csv = _nan_box_csv(tmp_path, (62, 68), (-24, -6))
+    grid = _custom_grid({"name": "custom", "path": csv})
+    assert np.isfinite(grid.ds["h"]).all()
+    # plot_compare reads the same area, so it does not raise either
+    plt.close("all")
+    grid.plot_compare(save_path=str(tmp_path / "compare.png"))
+    plt.close("all")
+
+    monkeypatch.setattr(topography, "CUSTOM_BUFFER_POINTS", 3)
+    with pytest.raises(ValueError, match="no valid values in or around the grid"):
+        _custom_grid({"name": "custom", "path": csv})
+
+
+def test_custom_topography_gridded_uses_the_cells_available(tmp_path):
+    """A file that ends 3 cells from the grid is used as it is."""
+    df, csv, _ = _custom_bathymetry((-25, -5), (60, 70), 0.25, tmp_path)
+    grid = _custom_grid({"name": "custom", "path": csv})
+    lat, lon = grid.ds["lat_rho"], grid.ds["lon_rho"] - 360
+    margin = 3 * 0.25
+    near = df["lat"].between(float(lat.min()) - margin, float(lat.max()) + margin) & df[
+        "lon"
+    ].between(float(lon.min()) - margin, float(lon.max()) + margin)
+    cropped = tmp_path / "cropped.csv"
+    df[near].to_csv(cropped, index=False)
+    grid_cropped = _custom_grid({"name": "custom", "path": cropped})
+    xr.testing.assert_allclose(grid_cropped.ds["h"], grid.ds["h"])
 
 
 def _thinned_csv(df, tmp_path, name="thinned.csv"):
@@ -1640,7 +1681,10 @@ def test_custom_topography_scattered_sparser_than_buffer(tmp_path, caplog):
             center_lat=65.5,
             rot=0,
         )
-    assert "farther from the nearest topography data point" in caplog.text
+    assert (
+        "farther from the nearest point of the custom scattered data provided"
+        in caplog.text
+    )
     assert np.isfinite(grid.ds["h"]).all()
 
 
@@ -1693,7 +1737,10 @@ def test_custom_topography_scattered_water_only(tmp_path, caplog, scattered):
     grid_gridded = _custom_grid({"name": "custom", "path": paths["gridded"]}, **kwargs)
     with caplog.at_level(logging.WARNING):
         grid = _custom_grid({"name": "custom", "path": paths[scattered]}, **kwargs)
-    assert "lie outside the area covered by the topography points" in caplog.text
+    assert (
+        "lie outside the area covered by the custom scattered data provided"
+        in caplog.text
+    )
     assert np.isfinite(grid.ds["h"]).all()
     water = grid.ds["mask_rho"] == 1
     npt.assert_allclose(
@@ -1731,6 +1778,81 @@ def test_custom_topography_scattered_water_beyond_extent(
         with caplog.at_level(logging.WARNING):
             grid = _custom_grid(source, **kwargs)
         assert "lie outside the area covered" in caplog.text
+        assert np.isfinite(grid.ds["h"]).all()
+
+
+def test_custom_topography_scattered_stray_points_do_not_widen_extent(tmp_path):
+    """Points far from the grid do not stretch the extent, so water past it raises.
+
+    A survey covers the western part of an open-ocean grid, and two stray points lie
+    about 120 km east of it, beyond the 4 grid spacings that count as near the grid.
+    """
+    kwargs = {"nx": 20, "ny": 20, "size_x": 200, "size_y": 200}
+    kwargs.update({"center_lon": -140, "center_lat": 10, "rot": 0})
+    lons = np.arange(-142, -140.5, 0.05)
+    lats = np.arange(8, 12, 0.05)
+    lon2d, lat2d = np.meshgrid(lons, lats)
+    z = -4000 - 200 * np.sin(np.radians(20 * lon2d)) * np.cos(np.radians(20 * lat2d))
+    survey = pd.DataFrame({"lat": lat2d.ravel(), "lon": lon2d.ravel(), "z": z.ravel()})
+    stray = pd.DataFrame({"lat": [9.0, 11.0], "lon": [-138.0, -138.0], "z": -4000.0})
+    path = tmp_path / "survey_and_strays.csv"
+    pd.concat([survey, stray]).to_csv(path, index=False)
+    with pytest.raises(ValueError, match="by more than 4 grid spacings"):
+        _custom_grid({"name": "custom", "path": path}, **kwargs)
+
+
+def test_custom_topography_scattered_grid_inside_hole_raises(tmp_path):
+    """A grid inside a hole in the data, with no point within 4 spacings, raises.
+
+    The data surrounds the grid, so its extent covers it, but the nearest point is
+    about 60 km past the grid's edge, beyond 4 grid spacings (40 km).
+    """
+    kwargs = {"nx": 20, "ny": 20, "size_x": 200, "size_y": 200}
+    kwargs.update({"center_lon": -140, "center_lat": 10, "rot": 0})
+    lon2d, lat2d = np.meshgrid(np.arange(-143, -137, 0.05), np.arange(7, 13, 0.05))
+    hole = (np.abs(lon2d + 140) < 1.5) & (np.abs(lat2d - 10) < 1.5)
+    lon, lat = lon2d[~hole], lat2d[~hole]
+    z = -4000 - 200 * np.sin(np.radians(20 * lon)) * np.cos(np.radians(20 * lat))
+    path = tmp_path / "hole.csv"
+    pd.DataFrame({"lat": lat, "lon": lon, "z": z}).to_csv(path, index=False)
+    with pytest.raises(ValueError, match="lie within 4 grid spacings of it"):
+        _custom_grid({"name": "custom", "path": path}, **kwargs)
+
+
+@pytest.mark.parametrize(("cells_short", "raises"), [(1, False), (3, False), (6, True)])
+def test_custom_topography_sparse_scattered_beyond_extent(
+    tmp_path, caplog, cells_short, raises
+):
+    """For data 2 times coarser than the grid, the distance past the extent counts.
+
+    Points 2 grid spacings apart stop ``cells_short`` grid spacings short of the
+    east edge of an open-ocean grid. The nearest point to a cell just past the edge
+    can be farther than the cell lies past the edge, so only the latter is checked:
+    up to 4 grid spacings are filled from the nearest point, and farther raises.
+    Data this dense does not trigger the warning about points far from the data.
+    """
+    kwargs = {"nx": 50, "ny": 50, "size_x": 100, "size_y": 100}
+    kwargs.update({"center_lon": -140, "center_lat": 10, "rot": 0})
+    east_edge = float(_custom_grid(None, **kwargs).ds["lon_rho"].max()) - 360
+    spacing_lat = 2 / 111.32
+    spacing_lon = spacing_lat / np.cos(np.radians(10))
+    east_stop = east_edge - cells_short * spacing_lon
+    lons = east_stop - np.arange(0, 1.4, 2 * spacing_lon)[::-1]
+    lats = np.arange(9.3, 10.7 + 1e-9, 2 * spacing_lat)
+    lon2d, lat2d = np.meshgrid(lons, lats)
+    z = -4000 - 200 * np.sin(np.radians(20 * lon2d)) * np.cos(np.radians(20 * lat2d))
+    df = pd.DataFrame({"lat": lat2d.ravel(), "lon": lon2d.ravel(), "z": z.ravel()})
+    scattered = tmp_path / "coarse.csv"
+    df.iloc[1:].to_csv(scattered, index=False)
+    source = {"name": "custom", "path": scattered}
+    if raises:
+        with pytest.raises(ValueError, match="by more than 4 grid spacings"):
+            _custom_grid(source, **kwargs)
+    else:
+        with caplog.at_level(logging.WARNING):
+            grid = _custom_grid(source, **kwargs)
+        assert "lie outside the area covered" in caplog.text
+        assert "farther from the nearest point" not in caplog.text
         assert np.isfinite(grid.ds["h"]).all()
 
 

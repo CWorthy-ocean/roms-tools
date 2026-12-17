@@ -2,6 +2,28 @@
 
 <!-- towncrier release notes start -->
 
+## 5.6.0
+
+### Changes to Output
+
+* `align_grids` no longer leaves wet child boundary points with land just inside them, where ROMS's Flather boundary condition pulls the sea level to 0. These points are now land, so child masks, and depths near them, can change along the edges. ([#762](https://github.com/CWorthy-ocean/roms-tools/pull/762))
+* `align_grids` now updates the child grid's `mask_u` and `mask_v` to match its blended `mask_rho`, so the saved child grid and the velocities in forcing made for it can change near the open boundaries. ([#763](https://github.com/CWorthy-ocean/roms-tools/pull/763))
+  * A child grid saved by an earlier version keeps its old velocity masks when read with `Grid(filename=...)`; rebuild it with `align_grids` or `Grid.from_yaml`.
+
+### New Features
+
+* `Grid` can take its topography from your own CSV or NetCDF file of `lat`, `lon`, and `z` with `topography_source={"name": "custom", "path": ...}`; the `Grid` docstring lists the file rules. ([#757](https://github.com/CWorthy-ocean/roms-tools/pull/757))
+  * `Grid.plot_compare()` plots your data beside the grid's bathymetry, on the same map extent and color scale.
+
+### Bug Fixes
+
+* `ROMSOutput.regrid` now regrids the automatically added velocity partner (`v` when only `u` is requested, and vice versa) onto the requested depths; it was left on `s_rho`. ([#744](https://github.com/CWorthy-ocean/roms-tools/pull/744))
+* `RiverForcing` now records `model_reference_date` as a global attribute of its dataset and saved file, like the other forcing classes. ([#758](https://github.com/CWorthy-ocean/roms-tools/pull/758))
+
+### Miscellaneous
+
+* `UpscaledCDR` no longer describes the `<parent>_DIC_difference_inside_<child>` diagnostic as double counting: under one-way nesting it measures perturbation that only the parent carries, simulated with the parent's coarser physics. ([#761](https://github.com/CWorthy-ocean/roms-tools/pull/761))
+
 ## 5.5.0
 
 ### Breaking Changes

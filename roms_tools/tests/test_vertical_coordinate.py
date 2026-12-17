@@ -102,3 +102,26 @@ def test_compute_depth_coordinates():
 
     with pytest.raises(ValueError, match="Invalid location"):
         compute_depth_coordinates(grid_ds, location="invalid")
+
+
+# CSF of ucla-roms 0.16.0 (src/set_scoord_mod.F90, compiled unchanged) at
+# sigma = -0.9 and -0.5, for (theta_s, theta_b).
+UCLA_ROMS_CSF = {
+    (0.0, 0.0): (-8.10000000000000053e-01, -2.50000000000000000e-01),
+    (0.0, 2.0): (-9.27644305782258205e-01, -4.55054233923411267e-01),
+    (5.0, 0.0): (-6.01204085447860526e-01, -7.01037165451081495e-02),
+    (5.0, 2.0): (-8.09019067166472428e-01, -1.51298043077170458e-01),
+    (10.0, 10.0): (-9.74776354271068568e-01, -6.43218211624036751e-02),
+}
+
+
+@pytest.mark.parametrize("vstretching", [4, 5])
+@pytest.mark.parametrize(("theta_s", "theta_b"), list(UCLA_ROMS_CSF))
+def test_compute_cs_matches_ucla_roms_csf(theta_s, theta_b, vstretching):
+    """theta_s = 0 gives -sigma**2 and theta_b = 0 no bottom refinement, as in
+    ucla-roms and myroms; Vstretching 4 and 5 share this curve.
+    """
+    cs = compute_cs(np.array([-0.9, -0.5]), theta_s, theta_b, vstretching)
+    np.testing.assert_allclose(
+        cs, UCLA_ROMS_CSF[(theta_s, theta_b)], rtol=1e-14, atol=0
+    )

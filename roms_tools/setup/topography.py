@@ -6,7 +6,15 @@ from itertools import count
 import gcm_filters
 import numpy as np
 import xarray as xr
+from scipy.interpolate import LinearNDInterpolator
+from scipy.spatial import QhullError
 
+from roms_tools.constants import R_EARTH
+from roms_tools.datasets.custom_topography import (
+    CustomTopographyDataset,
+    ScatteredTopography,
+    load_custom_topography,
+)
 from roms_tools.datasets.lat_lon_datasets import (
     EMODDataset,
     ETOPO5Dataset,
@@ -14,7 +22,33 @@ from roms_tools.datasets.lat_lon_datasets import (
     SRTM15Dataset,
 )
 from roms_tools.regrid import LateralRegridToROMS
-from roms_tools.setup.utils import handle_boundaries
+from roms_tools.setup.utils import (
+    build_kdtree_from_latlon,
+    handle_boundaries,
+    latlon_to_xyz,
+)
+
+# Buffer around the grid when trimming the topography data: in data points for
+# gridded sources, in grid spacings (or data spacings, if sparser) for the custom
+# scattered data provided.
+BUFFER_POINTS = 3
+
+# Buffer, in the file's cells, around the grid for gridded custom topography: the
+# area whose z is read, checked and filled. A file that ends sooner gives the cells
+# it has.
+CUSTOM_BUFFER_POINTS = 5
+
+# Water grid points may lie outside the lat/lon extent of the custom scattered data
+# provided near the grid (its points within this many grid spacings of the grid's
+# lat/lon box) by up to this many local grid spacings, as where the ROMS mask and
+# the custom data trace the coast slightly differently; farther out is an error. The
+# Grid docstring states this number.
+EXTENT_TOLERANCE_SPACINGS = 4
+
+# Water grid points inside the area the custom scattered data provided covers, but
+# farther than this many local grid spacings from its nearest point, are counted in
+# a warning. Data up to 2 times coarser than the grid does not trigger it.
+SPARSE_WARNING_SPACINGS = 2
 
 
 def add_topography(
@@ -65,14 +99,26 @@ def add_topography(
             f"Reading the topography data: {time.time() - start_time:.3f} seconds"
         )
 
+    area = 1 / ds["pm"] / ds["pn"]
+
     # interpolate topography onto desired grid
-    hraw = _make_raw_topography(data, target_coords, verbose=verbose)
+    if isinstance(data, ScatteredTopography):
+        hraw = _make_raw_topography_from_points(
+            data, target_coords, grid_spacing=np.sqrt(area), verbose=verbose
+        )
+    elif isinstance(data, CustomTopographyDataset):
+        hraw = _make_raw_topography(
+            data, target_coords, buffer_points=CUSTOM_BUFFER_POINTS, verbose=verbose
+        )
+        if data.needs_lateral_fill:
+            _check_filled_custom_cells(data, target_coords)
+    else:
+        hraw = _make_raw_topography(data, target_coords, verbose=verbose)
     nan_check(hraw)
 
     # smooth topography domain-wide with Gaussian kernel to avoid grid scale instabilities
     if verbose:
         start_time = time.time()
-    area = 1 / ds["pm"] / ds["pn"]
     hraw = _smooth_topography_globally(hraw, smooth_factor, area)
     if verbose:
         logging.info(
@@ -109,7 +155,8 @@ def _get_topography_data(source):
     Returns
     -------
     data : object
-        The loaded topography dataset (ETOPO5 or SRTM15).
+        The loaded topography dataset, or the points of the custom scattered data
+        provided.
     """
     kwargs = {"use_dask": False}
 
@@ -126,16 +173,18 @@ def _get_topography_data(source):
     elif source["name"] == "ETOPO2022":
         kwargs["filename"] = source["path"]
         data = ETOPO2022Dataset(**kwargs)
+    elif source["name"] == "custom":
+        data = load_custom_topography(source["path"])
     else:
         raise ValueError(
-            'Only "ETOPO5", "SRTM15", "EMOD", and "ETOPO2022" are valid options for topography_source["name"].'
+            'Only "ETOPO5", "SRTM15", "EMOD", "ETOPO2022", and "custom" are valid options for topography_source["name"].'
         )
 
     return data
 
 
 def _make_raw_topography(
-    data, target_coords, method="linear", verbose=False
+    data, target_coords, method="linear", buffer_points=BUFFER_POINTS, verbose=False
 ) -> xr.DataArray:
     """Regrid topography data to match target coordinates.
 
@@ -147,6 +196,9 @@ def _make_raw_topography(
         The target coordinates to which the data will be regridded.
     method : str, optional
         The regridding method to use, by default "linear".
+    buffer_points : int, optional
+        Buffer, in the data's cells, around the grid domain, by default
+        ``BUFFER_POINTS``.
     verbose : bool, optional
         If True, logs the time taken for regridding, by default False.
 
@@ -156,7 +208,10 @@ def _make_raw_topography(
         The regridded topography data with the sign flipped (bathymetry positive).
     """
     data.choose_subdomain(
-        target_coords, buffer_points=3, unchunk_lateral_dims=True, verbose=verbose
+        target_coords,
+        buffer_points=buffer_points,
+        unchunk_lateral_dims=True,
+        verbose=verbose,
     )
     # Enforce double precision to ensure reproducibility
     data.convert_to_float64()
@@ -175,6 +230,421 @@ def _make_raw_topography(
     hraw = -hraw
 
     return hraw
+
+
+def _check_filled_custom_cells(data: CustomTopographyDataset, target_coords) -> None:
+    """Warn about water points whose depth comes partly from filled cells.
+
+    Called after :func:`_make_raw_topography`, so ``data.ds`` is the subdomain and
+    its ``mask`` (1 where the file had data, 0 where it was filled) is unchanged
+    by the fill.
+
+    Parameters
+    ----------
+    data : CustomTopographyDataset
+        The custom topography, after :func:`_make_raw_topography`.
+    target_coords : dict
+        Target coordinates; ``target_coords["mask"]`` is the ROMS land mask
+        (1 = water), or None, in which case no warning is given.
+    """
+    roms_mask = target_coords.get("mask")
+    if roms_mask is None:
+        return
+    source_mask = LateralRegridToROMS(target_coords, data.dim_names).apply(
+        data.ds["mask"], method="linear"
+    )
+    water = roms_mask == 1
+    # Linear weights of a 0/1 mask sum to 1, so allow for rounding only.
+    n_from_filled = int(((source_mask < 0.999) & water).sum())
+    if n_from_filled:
+        n_water = int(water.sum())
+        logging.warning(
+            f"{n_from_filled} of {n_water} water grid points "
+            f"({100 * n_from_filled / n_water:.1f}%) take their depth at least "
+            "partly from topography cells that had no data and were filled "
+            "laterally. Check the depth there, or use data that covers them."
+        )
+
+
+def _make_raw_topography_from_points(
+    data: ScatteredTopography,
+    target_coords,
+    grid_spacing: xr.DataArray,
+    verbose: bool = False,
+) -> xr.DataArray:
+    """Interpolate the custom scattered data provided onto the target rho-points.
+
+    Grid points inside the area the custom scattered data covers (the convex hull
+    of its points) are interpolated linearly. Grid points outside it take the depth
+    of the nearest point of that data, as gridded sources fill cells without data
+    from the cells around them, so custom data that covers only the water is
+    enough. Water grid points must lie within the lat/lon extent of the custom data
+    near the grid (its points within ``EXTENT_TOLERANCE_SPACINGS`` grid spacings of
+    the grid's lat/lon box), or at most ``EXTENT_TOLERANCE_SPACINGS`` grid spacings
+    outside it. Only water grid points decide how far to search for points of the
+    custom data and are counted in the warnings.
+
+    Parameters
+    ----------
+    data : ScatteredTopography
+        The custom scattered data provided (lat, lon in degrees; z elevation in
+        meters).
+    target_coords : dict
+        Target coordinates: ``"lat"`` and ``"lon"`` are 2-D arrays on
+        (eta_rho, xi_rho), with longitudes that do not jump at a seam, and
+        ``"mask"`` is the ROMS land mask (1 = water), or None, in which case every
+        grid point counts as water.
+    grid_spacing : xr.DataArray
+        Local grid spacing in meters on (eta_rho, xi_rho), used to flag grid points
+        that are far from every point of the custom data.
+    verbose : bool, optional
+        If True, logs timing information. Defaults to False.
+
+    Returns
+    -------
+    xr.DataArray
+        The topography with the sign flipped (bathymetry positive).
+
+    Raises
+    ------
+    ValueError
+        If fewer than three points of the custom scattered data provided lie near
+        the grid domain, water grid points lie well outside the lat/lon extent of the
+        custom data near the grid, its points do not span an area, or no water grid
+        point lies inside the area they cover.
+    """
+    tlat = target_coords["lat"]
+    tlon = target_coords["lon"]
+    tlat_values, tlon_values = tlat.values, tlon.values
+    mask = target_coords.get("mask")
+    water = np.ones(tlat.shape, dtype=bool) if mask is None else mask.values == 1
+    if not water.any():
+        water[:] = True
+    spacing = grid_spacing.values
+
+    lon = _wrap_to_grid_window(data.lon, tlon_values)
+
+    if verbose:
+        start_time = time.time()
+    # Trim the custom scattered data provided to the grid's bounding box plus a
+    # buffer before any further work, as choose_subdomain does for the gridded
+    # sources: first a buffer of BUFFER_POINTS grid spacings, widened to
+    # BUFFER_POINTS nearest-data distances where the custom data is sparser than the
+    # grid at a water point. A point of the custom data outside the trimmed set is
+    # farther from every grid point than the buffer, so the distances measured on
+    # the trimmed set are the distances to its nearest point in the whole file. Land
+    # grid points, where the custom data may end at the coast, do not widen the
+    # buffer.
+    max_spacing = float(spacing.max())
+    buffer = BUFFER_POINTS * max_spacing
+    keep = _points_near_grid(data.lat, lon, tlat_values, tlon_values, buffer)
+    if not keep.any():
+        # No point of the custom data lies that close to the grid: measure from all
+        # of its points instead.
+        keep = np.ones(data.z.size, dtype=bool)
+    dist, nearest = _nearest_data_point(
+        data.lat[keep], lon[keep], tlat_values, tlon_values
+    )
+    needed = BUFFER_POINTS * float(dist[water].max()) + max_spacing
+    if needed > buffer:
+        keep = _points_near_grid(data.lat, lon, tlat_values, tlon_values, needed)
+        dist, nearest = _nearest_data_point(
+            data.lat[keep], lon[keep], tlat_values, tlon_values
+        )
+    if verbose:
+        logging.info(
+            f"Trimming the custom scattered data and measuring nearest-data distances: {time.time() - start_time:.3f} seconds"
+        )
+
+    if keep.sum() < 3:
+        raise ValueError(
+            "The custom topography data does not cover the grid domain: fewer than 3 "
+            "points of the custom scattered data provided lie near it."
+        )
+    # The extent is that of the custom scattered data near the grid, so that its
+    # points far from the grid do not stretch it. The widened trim above can reach
+    # such points.
+    near = _points_near_grid(
+        data.lat, lon, tlat_values, tlon_values, EXTENT_TOLERANCE_SPACINGS * max_spacing
+    )
+    if not near.any():
+        raise ValueError(
+            "The custom topography data does not cover the grid domain: no points of "
+            "the custom scattered data provided lie within "
+            f"{EXTENT_TOLERANCE_SPACINGS} grid spacings of it."
+        )
+    _check_water_within_extent(
+        data.lat[near], lon[near], tlat_values, tlon_values, water, spacing
+    )
+
+    if verbose:
+        start_time = time.time()
+    z_kept = data.z[keep]
+    # Scale the longitudes by cos(latitude), so that a degree of longitude and one
+    # of latitude are about the same distance and the triangles are not stretched
+    # at high latitude. One factor serves the whole grid, which suits regional
+    # grids but not very tall grids or grids near the pole.
+    lon_scale = np.cos(np.radians(tlat_values.mean()))
+    # Linear rather than spline interpolation avoids overshoot in sparse gaps; the
+    # domain-wide and local smoothing that follow remove the resulting faceting.
+    try:
+        interp = LinearNDInterpolator(
+            np.column_stack([lon[keep] * lon_scale, data.lat[keep]]), z_kept
+        )
+    except QhullError as e:
+        raise ValueError(
+            "The points of the custom scattered data provided near the grid domain "
+            "do not span an area (they lie on a line or coincide), so they cannot be "
+            "interpolated."
+        ) from e
+    z = interp(tlon_values * lon_scale, tlat_values)
+    if verbose:
+        logging.info(
+            f"Triangulating and interpolating the topography: {time.time() - start_time:.3f} seconds"
+        )
+
+    outside = np.isnan(z)
+    if not (water & ~outside).any():
+        raise ValueError(
+            "The custom topography data does not cover the grid domain: no water grid "
+            "point lies inside the area covered by the custom scattered data provided."
+        )
+    z[outside] = z_kept[nearest[outside]]
+    _warn_about_point_coverage(water, outside, dist, spacing)
+
+    # flip sign so that bathymetry is positive
+    return -tlat.copy(data=z)
+
+
+def _check_water_within_extent(
+    lat: np.ndarray,
+    lon: np.ndarray,
+    tlat: np.ndarray,
+    tlon: np.ndarray,
+    water: np.ndarray,
+    spacing: np.ndarray,
+) -> None:
+    """Raise if water grid points lie well past the extent of the custom data provided.
+
+    Beyond the lat/lon extent of the custom scattered data provided, its nearest
+    point can be arbitrarily far away, so filling water there from it would make up
+    the bathymetry. Water up to ``EXTENT_TOLERANCE_SPACINGS`` local grid spacings
+    past the extent, land outside the extent, and gaps inside it are filled from the
+    nearest point. The distance past the extent does not depend on how far apart the
+    points of the custom data are.
+
+    Parameters
+    ----------
+    lat, lon : np.ndarray
+        Latitudes and longitudes in degrees of the points of the custom scattered
+        data provided near the grid, the longitudes in the same 360-degree window as
+        ``tlon``.
+    tlat, tlon : np.ndarray
+        Target latitudes and longitudes in degrees.
+    water : np.ndarray
+        Boolean mask of the water grid points.
+    spacing : np.ndarray
+        Local grid spacing in meters.
+
+    Raises
+    ------
+    ValueError
+        If any such water grid point lies too far past the extent.
+    """
+    lat_min, lat_max = float(lat.min()), float(lat.max())
+    lon_min, lon_max = float(lon.min()), float(lon.max())
+    # How far each grid point lies past the extent, in meters (0 inside it)
+    past_lat = np.maximum(lat_min - tlat, tlat - lat_max).clip(min=0)
+    past_lon = np.maximum(lon_min - tlon, tlon - lon_max).clip(min=0)
+    past = (
+        np.hypot(past_lat, past_lon * np.cos(np.radians(tlat)))
+        * np.radians(1)
+        * R_EARTH
+    )
+    beyond = water & (past > EXTENT_TOLERANCE_SPACINGS * spacing)
+    n_beyond = int(beyond.sum())
+    if n_beyond:
+
+        def wrap(x: float) -> float:
+            return (x + 180) % 360 - 180
+
+        raise ValueError(
+            "The custom topography data does not cover the grid domain: "
+            f"{n_beyond} of {int(water.sum())} water grid points lie outside the "
+            "lat/lon extent of the topography points near the edge of the grid "
+            f"(lat {lat_min:.2f} to {lat_max:.2f}, lon {wrap(lon_min):.2f} to "
+            f"{wrap(lon_max):.2f}) by more than {EXTENT_TOLERANCE_SPACINGS} grid "
+            "spacings (up to "
+            f"{float(past[beyond].max()) / 1000:.1f} km), while the grid spans "
+            f"lat {float(tlat.min()):.2f} to {float(tlat.max()):.2f}, lon "
+            f"{wrap(float(tlon.min())):.2f} to {wrap(float(tlon.max())):.2f}. Use "
+            "data that covers all the water in the domain."
+        )
+
+
+def _warn_about_point_coverage(
+    water: np.ndarray, outside: np.ndarray, dist: np.ndarray, spacing: np.ndarray
+) -> None:
+    """Warn about water grid points that the custom scattered data covers poorly.
+
+    Parameters
+    ----------
+    water : np.ndarray
+        Boolean mask of the water grid points.
+    outside : np.ndarray
+        Boolean mask of the grid points outside the area the custom scattered data
+        provided covers, which take the depth of its nearest point.
+    dist : np.ndarray
+        Distance in meters from each grid point to the nearest point of the custom
+        data.
+    spacing : np.ndarray
+        Local grid spacing in meters.
+    """
+    n_water = int(water.sum())
+    filled = water & outside
+    n_filled = int(filled.sum())
+    if n_filled:
+        logging.warning(
+            f"{n_filled} of {n_water} water grid points "
+            f"({100 * n_filled / n_water:.1f}%) lie outside the area covered by the "
+            "custom scattered data provided and take the depth of its nearest point, "
+            f"up to {float(dist[filled].max()) / 1000:.1f} km away. Check the depth "
+            "there, or use data that covers them."
+        )
+    far = water & ~outside & (dist > SPARSE_WARNING_SPACINGS * spacing)
+    n_far = int(far.sum())
+    if n_far:
+        logging.warning(
+            f"{n_far} of {n_water} water grid points ({100 * n_far / n_water:.1f}%) "
+            "are farther from the nearest point of the custom scattered data provided "
+            f"than {SPARSE_WARNING_SPACINGS} local grid spacings (up to "
+            f"{float(dist[far].max()) / 1000:.1f} km). Topography there is linearly "
+            "interpolated between distant points of that data and may be inaccurate; "
+            "consider denser data."
+        )
+
+
+def custom_topography_near_grid(
+    topography_source: dict, target_coords: dict, grid_spacing: xr.DataArray
+) -> xr.DataArray:
+    """Read the custom topography data in and around the grid domain, for plotting.
+
+    Parameters
+    ----------
+    topography_source : dict
+        The topography source, with ``"name"`` ``"custom"`` and ``"path"``.
+    target_coords : dict
+        Target coordinates, as for :func:`add_topography`.
+    grid_spacing : xr.DataArray
+        Local grid spacing in meters on (eta_rho, xi_rho).
+
+    Returns
+    -------
+    xr.DataArray
+        Elevation ``z`` in meters with ``lat`` and ``lon`` coordinates in degrees:
+        on (lat, lon) for gridded data, or on ``point`` for the custom scattered
+        data provided, with the longitudes in the same 360-degree window as the
+        grid's.
+    """
+    data = load_custom_topography(topography_source["path"])
+    if isinstance(data, ScatteredTopography):
+        tlat, tlon = target_coords["lat"].values, target_coords["lon"].values
+        lon = _wrap_to_grid_window(data.lon, tlon)
+        buffer = BUFFER_POINTS * float(grid_spacing.max())
+        keep = _points_near_grid(data.lat, lon, tlat, tlon, buffer)
+        return xr.DataArray(
+            data.z[keep],
+            dims="point",
+            coords={"lat": ("point", data.lat[keep]), "lon": ("point", lon[keep])},
+        )
+    # A CustomTopographyDataset names its dimensions lat and lon.
+    data.choose_subdomain(target_coords, buffer_points=CUSTOM_BUFFER_POINTS)
+    return data.ds[data.var_names["topo"]]
+
+
+def _wrap_to_grid_window(lon: np.ndarray, tlon: np.ndarray) -> np.ndarray:
+    """Wrap longitudes into the 360-degree window centred on the grid.
+
+    Points of the custom scattered data provided on both sides of a longitude seam
+    then lie next to each other.
+
+    Parameters
+    ----------
+    lon : np.ndarray
+        Longitudes of the custom scattered data provided, in degrees.
+    tlon : np.ndarray
+        Target longitudes in degrees, without a jump at a seam.
+
+    Returns
+    -------
+    np.ndarray
+        The wrapped longitudes, a new array.
+    """
+    offset = (float(tlon.min()) + float(tlon.max())) / 2 - 180
+    wrapped = lon - offset
+    np.mod(wrapped, 360, out=wrapped)
+    wrapped += offset
+    return wrapped
+
+
+def _points_near_grid(
+    lat: np.ndarray,
+    lon: np.ndarray,
+    tlat: np.ndarray,
+    tlon: np.ndarray,
+    buffer: float,
+) -> np.ndarray:
+    """Select custom scattered data points inside the grid's lat/lon box plus a buffer.
+
+    Parameters
+    ----------
+    lat, lon : np.ndarray
+        Latitudes and longitudes in degrees of the custom scattered data provided,
+        the longitudes in the same 360-degree window as ``tlon``.
+    tlat, tlon : np.ndarray
+        Target latitudes and longitudes in degrees.
+    buffer : float
+        Buffer around the bounding box in meters.
+
+    Returns
+    -------
+    np.ndarray
+        Boolean mask over the points of the custom data.
+    """
+    meters_to_deg = 360 / (2 * np.pi * R_EARTH)
+    margin_lat = buffer * meters_to_deg
+    max_abs_lat = min(np.abs(tlat).max() + margin_lat, 90.0)
+    margin_lon = margin_lat / max(np.cos(np.radians(max_abs_lat)), 0.01)
+    return (
+        (lat >= tlat.min() - margin_lat)
+        & (lat <= tlat.max() + margin_lat)
+        & (lon >= tlon.min() - margin_lon)
+        & (lon <= tlon.max() + margin_lon)
+    )
+
+
+def _nearest_data_point(
+    lat: np.ndarray, lon: np.ndarray, tlat: np.ndarray, tlon: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Find the nearest custom scattered data point to each target, on the sphere.
+
+    Parameters
+    ----------
+    lat, lon : np.ndarray
+        Latitudes and longitudes in degrees of the custom scattered data provided.
+    tlat, tlon : np.ndarray
+        Target latitudes and longitudes in degrees, 2-D on (eta_rho, xi_rho).
+
+    Returns
+    -------
+    tuple[np.ndarray, np.ndarray]
+        The great-circle distance in meters to the nearest point of the custom data
+        and that point's index in ``lat`` and ``lon``, both shaped like ``tlat``.
+    """
+    tree = build_kdtree_from_latlon(lat, lon)
+    chord, index = tree.query(latlon_to_xyz(tlat.ravel(), tlon.ravel()), workers=-1)
+    dist = 2 * R_EARTH * np.arcsin(np.minimum(chord / 2, 1.0))
+    return dist.reshape(tlat.shape), index.reshape(tlat.shape)
 
 
 def _smooth_topography_globally(hraw, factor, area) -> xr.DataArray:

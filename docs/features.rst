@@ -10,7 +10,7 @@ Preprocessing and Model Inputs
 
 1. **Model Grid**: Customizable, curvilinear, and orthogonal grid designed to maintain a nearly uniform horizontal resolution across the domain. The grid is rotatable to align with coastlines and features a terrain-following vertical coordinate.
 
-2. **Bathymetry**: Derived from **SRTM15** :cite:`tozer_global_2019` or **EMODnet** :cite:`emodnet-bathymetry-2022`
+2. **Bathymetry**: Derived from **SRTM15** :cite:`tozer_global_2019` or **EMODnet** :cite:`emodnet-bathymetry-2022` or a user-supplied CSV or NetCDF file
 
 3. **Land Mask**: Inferred from coastlines provided by **Natural Earth** or the Global Self-consistent, Hierarchical, High-resolution Geography (**GSHHG**) Database :cite:`wessel_global_1996`.
 

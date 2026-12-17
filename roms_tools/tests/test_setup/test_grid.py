@@ -8,22 +8,30 @@ import geopandas as gpd
 import matplotlib.pyplot as plt
 import numpy as np
 import numpy.testing as npt
+import pandas as pd
 import pytest
 import xarray as xr
+from matplotlib.collections import PathCollection, QuadMesh
 from scipy.ndimage import label
 from shapely.geometry import box
 
+import roms_tools.plot
 from conftest import calculate_file_hash
 from roms_tools import Grid
 from roms_tools.constants import (
     MAXIMUM_GRID_SIZE,
+    R_EARTH,
     UPPER_BOUND_THETA_B,
     UPPER_BOUND_THETA_S,
 )
+from roms_tools.datasets.custom_topography import ScatteredTopography
 from roms_tools.datasets.download import download_test_data
 from roms_tools.setup.grid import add_classic_grid_variables
 from roms_tools.setup.mask import _close_narrow_channels, add_mask
-from roms_tools.setup.topography import _compute_rfactor
+from roms_tools.setup.topography import (
+    _compute_rfactor,
+    _make_raw_topography_from_points,
+)
 from roms_tools.vertical_coordinate import compute_depth_coordinates, sigma_stretch
 
 try:
@@ -1390,3 +1398,616 @@ def test_myroms_grid(grid, tmp_path, caplog):
     # theta_b = 0 is valid with Vstretching 1
     kwargs = {"size_x": 100, "size_y": 100, "center_lon": -20, "center_lat": 0}
     assert Grid(nx=1, ny=1, **kwargs, vstretching=1, theta_b=0.0).theta_b == 0.0
+
+
+# --- custom topography (CSV or NetCDF) ---
+
+
+def _custom_bathymetry(lon_range, lat_range, step, tmp_path, name="bathy.csv"):
+    """Write a smooth, all-negative bathymetry on a regular grid to CSV and NetCDF."""
+    lons = np.arange(lon_range[0], lon_range[1] + step / 2, step)
+    lats = np.arange(lat_range[0], lat_range[1] + step / 2, step)
+    lon2d, lat2d = np.meshgrid(lons, lats)
+    z = -2000 - 500 * np.sin(np.radians(3 * lon2d)) * np.cos(np.radians(3 * lat2d))
+    df = pd.DataFrame({"lat": lat2d.ravel(), "lon": lon2d.ravel(), "z": z.ravel()})
+    csv = tmp_path / name
+    df.to_csv(csv, index=False)
+    nc = tmp_path / (Path(name).stem + ".nc")
+    xr.Dataset({"z": (("lat", "lon"), z)}, coords={"lat": lats, "lon": lons}).to_netcdf(
+        nc
+    )
+    return df, csv, nc
+
+
+def _custom_grid(source, **kwargs):
+    params = {
+        "nx": 6,
+        "ny": 6,
+        "size_x": 300,
+        "size_y": 300,
+        "center_lon": -15,
+        "center_lat": 65,
+        "rot": -30,
+        "N": 10,
+    }
+    params.update(kwargs)
+    return Grid(topography_source=source, **params)
+
+
+def test_custom_topography_matches_netcdf(tmp_path):
+    _, csv, nc = _custom_bathymetry((-25, -5), (60, 70), 0.25, tmp_path)
+    grid_csv = _custom_grid({"name": "custom", "path": csv})
+    grid_nc = _custom_grid({"name": "SRTM15", "path": nc})
+    grid_custom_nc = _custom_grid({"name": "custom", "path": nc})
+    xr.testing.assert_allclose(grid_csv.ds["h"], grid_nc.ds["h"])
+    xr.testing.assert_allclose(grid_custom_nc.ds["h"], grid_nc.ds["h"])
+    xr.testing.assert_allclose(grid_custom_nc.ds["h"], grid_csv.ds["h"])
+
+
+def test_custom_topography_prime_meridian_conventions(tmp_path):
+    df, csv_180, _ = _custom_bathymetry((-8, 8), (60, 70), 0.25, tmp_path, "a.csv")
+    df["lon"] = df["lon"] % 360
+    csv_360 = tmp_path / "b.csv"
+    df.to_csv(csv_360, index=False)
+
+    kwargs = {"center_lon": 0, "center_lat": 65, "rot": 0}
+    grid_180 = _custom_grid({"name": "custom", "path": csv_180}, **kwargs)
+    grid_360 = _custom_grid({"name": "custom", "path": csv_360}, **kwargs)
+    xr.testing.assert_allclose(grid_180.ds["h"], grid_360.ds["h"])
+
+
+def test_custom_topography_scattered(tmp_path, caplog):
+    df, csv, _ = _custom_bathymetry((-25, -5), (60, 70), 0.25, tmp_path)
+    rng = np.random.default_rng(0)
+    thinned = tmp_path / "thinned.csv"
+    df[rng.random(len(df)) > 0.1].to_csv(thinned, index=False)
+
+    grid_full = _custom_grid({"name": "custom", "path": csv})
+    with caplog.at_level(logging.WARNING):
+        grid_scat = _custom_grid({"name": "custom", "path": thinned})
+    assert "do not form a complete regular lat/lon grid" in caplog.text
+    npt.assert_allclose(grid_scat.ds["h"], grid_full.ds["h"], rtol=0.05)
+
+
+def test_custom_topography_scattered_netcdf(tmp_path, caplog):
+    df, csv, _ = _custom_bathymetry((-25, -5), (60, 70), 0.25, tmp_path)
+    rng = np.random.default_rng(0)
+    kept = df[rng.random(len(df)) > 0.1]
+    thinned = tmp_path / "thinned.nc"
+    xr.Dataset(
+        {"z": ("point", kept["z"].to_numpy())},
+        coords={
+            "lat": ("point", kept["lat"].to_numpy()),
+            "lon": ("point", kept["lon"].to_numpy()),
+        },
+    ).to_netcdf(thinned)
+
+    grid_full = _custom_grid({"name": "custom", "path": csv})
+    with caplog.at_level(logging.WARNING):
+        grid_scat = _custom_grid({"name": "custom", "path": thinned})
+    assert "do not form a complete regular lat/lon grid" in caplog.text
+    npt.assert_allclose(grid_scat.ds["h"], grid_full.ds["h"], rtol=0.05)
+
+
+def test_custom_topography_sparse_scattered_warns(tmp_path, caplog):
+    rng = np.random.default_rng(1)
+    n = 400
+    df = pd.DataFrame(
+        {
+            "lat": rng.uniform(58, 72, n),
+            "lon": rng.uniform(-27, -3, n),
+            "z": -2000 - 300 * rng.random(n),
+        }
+    )
+    csv = tmp_path / "sparse.csv"
+    df.to_csv(csv, index=False)
+    # Points about 66 km apart on a 15 km grid: sparser than 2 grid spacings
+    with caplog.at_level(logging.WARNING):
+        _custom_grid(
+            {"name": "custom", "path": csv}, nx=20, ny=20, size_x=300, size_y=300
+        )
+    assert (
+        "farther from the nearest point of the custom scattered data provided"
+        in caplog.text
+    )
+
+
+@pytest.mark.parametrize("scattered", [False, True])
+def test_custom_topography_domain_beyond_data(tmp_path, scattered):
+    df, csv, _ = _custom_bathymetry((-16, -14), (64, 66), 0.25, tmp_path)
+    if scattered:
+        df.iloc[1:].to_csv(csv, index=False)
+    with pytest.raises(
+        ValueError, match="NaN values found|does not intersect|does not cover"
+    ):
+        _custom_grid({"name": "custom", "path": csv}, size_x=500, size_y=500)
+
+
+@pytest.mark.parametrize("as_path", [False, True], ids=["str", "Path"])
+def test_custom_topography_roundtrip_yaml(tmp_path, as_path):
+    _, csv, _ = _custom_bathymetry((-25, -5), (60, 70), 0.25, tmp_path)
+    grid = _custom_grid({"name": "custom", "path": csv if as_path else str(csv)})
+    assert grid.topography_source["path"] == str(csv)
+    yaml_path = tmp_path / "grid.yaml"
+    grid.to_yaml(yaml_path)
+    grid_from_file = Grid.from_yaml(yaml_path)
+    xr.testing.assert_equal(grid.ds, grid_from_file.ds)
+    grid.save(tmp_path / "grid.nc")
+    assert grid.ds.attrs["topography_source_path"] == str(csv)
+
+
+@pytest.mark.parametrize("fmt", ["csv", "nc"])
+def test_custom_topography_nan_land_matches_emod(tmp_path, caplog, monkeypatch, fmt):
+    """Gridded data with NaN over land is filled like EMOD data and warns."""
+    import roms_tools.setup.topography as topography
+
+    # EMOD reads 3 cells around the grid; read the same area, so the fill is the same
+    monkeypatch.setattr(topography, "CUSTOM_BUFFER_POINTS", topography.BUFFER_POINTS)
+    lons = np.arange(-25, -5 + 0.125, 0.25)
+    lats = np.arange(60, 70 + 0.125, 0.25)
+    lon2d, lat2d = np.meshgrid(lons, lats)
+    z = -2000 - 500 * np.sin(np.radians(3 * lon2d)) * np.cos(np.radians(3 * lat2d))
+    z[(lat2d > 63.4) & (lat2d < 66.6) & (lon2d > -24.5) & (lon2d < -13.5)] = np.nan
+    if fmt == "csv":
+        custom = tmp_path / "nan_land.csv"
+        pd.DataFrame(
+            {"lat": lat2d.ravel(), "lon": lon2d.ravel(), "z": z.ravel()}
+        ).to_csv(custom, index=False)
+    else:
+        custom = tmp_path / "nan_land.nc"
+        xr.Dataset(
+            {"z": (("lat", "lon"), z)}, coords={"lat": lats, "lon": lons}
+        ).to_netcdf(custom)
+    emod_nc = tmp_path / "emod_like.nc"
+    xr.Dataset(
+        {"elevation": (("lat", "lon"), z)}, coords={"lat": lats, "lon": lons}
+    ).to_netcdf(emod_nc)
+
+    with caplog.at_level(logging.WARNING):
+        grid_custom = _custom_grid({"name": "custom", "path": custom})
+    assert "have no z (NaN)" in caplog.text
+    assert "water grid points" in caplog.text
+    assert "do not form a complete regular lat/lon grid" not in caplog.text
+    assert np.isfinite(grid_custom.ds["h"]).all()
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        grid_emod = _custom_grid({"name": "EMOD", "path": emod_nc})
+    assert "water grid points" not in caplog.text  # EMOD's checks are unchanged
+    xr.testing.assert_allclose(grid_custom.ds["h"], grid_emod.ds["h"])
+
+
+def _nan_box_csv(tmp_path, lat_range, lon_range):
+    df, csv, _ = _custom_bathymetry((-25, -5), (60, 70), 0.25, tmp_path)
+    box = df["lat"].between(*lat_range) & df["lon"].between(*lon_range)
+    df.loc[box, "z"] = np.nan
+    df.to_csv(csv, index=False)
+    return csv
+
+
+def test_custom_topography_nan_only_away_from_domain(tmp_path, caplog):
+    """Missing z away from the grid domain is neither filled nor reported."""
+    csv = _nan_box_csv(tmp_path, (60, 61), (-25, -23))
+    with caplog.at_level(logging.WARNING):
+        grid = _custom_grid({"name": "custom", "path": csv})
+    assert "have no z (NaN)" not in caplog.text
+    assert "water grid points" not in caplog.text
+    assert np.isfinite(grid.ds["h"]).all()
+
+
+def test_custom_topography_no_valid_data_over_domain(tmp_path):
+    """No valid z within 5 cells of the grid raises; the nearest is 8 cells away."""
+    csv = _nan_box_csv(tmp_path, (61, 69), (-24, -6))
+    with pytest.raises(ValueError, match="no valid values in or around the grid"):
+        _custom_grid({"name": "custom", "path": csv})
+
+
+def test_custom_topography_gridded_reads_five_cells_around_grid(tmp_path, monkeypatch):
+    """Valid z 4.4 cells from the grid is used; with 3 cells there would be none."""
+    import roms_tools.setup.topography as topography
+
+    csv = _nan_box_csv(tmp_path, (62, 68), (-24, -6))
+    grid = _custom_grid({"name": "custom", "path": csv})
+    assert np.isfinite(grid.ds["h"]).all()
+    # plot_compare reads the same area, so it does not raise either
+    plt.close("all")
+    grid.plot_compare(save_path=str(tmp_path / "compare.png"))
+    plt.close("all")
+
+    monkeypatch.setattr(topography, "CUSTOM_BUFFER_POINTS", 3)
+    with pytest.raises(ValueError, match="no valid values in or around the grid"):
+        _custom_grid({"name": "custom", "path": csv})
+
+
+def test_custom_topography_gridded_uses_the_cells_available(tmp_path):
+    """A file that ends 3 cells from the grid is used as it is."""
+    df, csv, _ = _custom_bathymetry((-25, -5), (60, 70), 0.25, tmp_path)
+    grid = _custom_grid({"name": "custom", "path": csv})
+    lat, lon = grid.ds["lat_rho"], grid.ds["lon_rho"] - 360
+    margin = 3 * 0.25
+    near = df["lat"].between(float(lat.min()) - margin, float(lat.max()) + margin) & df[
+        "lon"
+    ].between(float(lon.min()) - margin, float(lon.max()) + margin)
+    cropped = tmp_path / "cropped.csv"
+    df[near].to_csv(cropped, index=False)
+    grid_cropped = _custom_grid({"name": "custom", "path": cropped})
+    xr.testing.assert_allclose(grid_cropped.ds["h"], grid.ds["h"])
+
+
+def _thinned_csv(df, tmp_path, name="thinned.csv"):
+    rng = np.random.default_rng(0)
+    thinned = df[rng.random(len(df)) > 0.1]
+    path = tmp_path / name
+    thinned.to_csv(path, index=False)
+    return thinned, path
+
+
+def test_custom_topography_scattered_trimmed_before_kdtree(tmp_path, monkeypatch):
+    """Scattered points far from the grid are dropped before the KD-tree is built."""
+    import roms_tools.setup.topography as topography
+
+    df, csv, _ = _custom_bathymetry((-25, -5), (60, 70), 0.25, tmp_path)
+    thinned, path = _thinned_csv(df, tmp_path)
+    tree_sizes = []
+    build = topography.build_kdtree_from_latlon
+
+    def recording_build(lat, lon):
+        tree_sizes.append(len(lat))
+        return build(lat, lon)
+
+    monkeypatch.setattr(topography, "build_kdtree_from_latlon", recording_build)
+    grid_scat = _custom_grid({"name": "custom", "path": path})
+    assert tree_sizes
+    assert max(tree_sizes) < len(thinned)
+
+    grid_full = _custom_grid({"name": "custom", "path": csv})
+    npt.assert_allclose(grid_scat.ds["h"], grid_full.ds["h"], rtol=0.05)
+
+
+def test_custom_topography_scattered_sparser_than_buffer(tmp_path, caplog):
+    """Data points farther apart than the initial buffer still cover the grid."""
+    df, _, _ = _custom_bathymetry((-25, -5), (60, 70), 1.0, tmp_path)
+    csv = tmp_path / "coarse.csv"
+    df.iloc[1:].to_csv(csv, index=False)  # scattered: one point missing
+    # A 30 km grid between data rows, so no point lies within 3 grid spacings
+    with caplog.at_level(logging.WARNING):
+        grid = _custom_grid(
+            {"name": "custom", "path": csv},
+            nx=3,
+            ny=3,
+            size_x=30,
+            size_y=30,
+            center_lon=-14.5,
+            center_lat=65.5,
+            rot=0,
+        )
+    assert (
+        "farther from the nearest point of the custom scattered data provided"
+        in caplog.text
+    )
+    assert np.isfinite(grid.ds["h"]).all()
+
+
+def test_custom_topography_scattered_repeated_soundings(tmp_path, caplog):
+    """Repeated positions in scattered data are averaged, not rejected."""
+    df, _, _ = _custom_bathymetry((-25, -5), (60, 70), 0.25, tmp_path)
+    thinned, path = _thinned_csv(df, tmp_path)
+    repeated = tmp_path / "repeated.csv"
+    pd.concat([thinned, thinned.iloc[::50]]).to_csv(repeated, index=False)
+
+    grid = _custom_grid({"name": "custom", "path": path})
+    with caplog.at_level(logging.INFO):
+        grid_rep = _custom_grid({"name": "custom", "path": repeated})
+    assert "z is averaged over each repeated position" in caplog.text
+    npt.assert_allclose(grid_rep.ds["h"], grid.ds["h"], rtol=1e-3)
+
+
+def _coastal_csvs(tmp_path, east_of):
+    """Write bathymetry off California, with no data east of ``east_of``, as a
+    gridded CSV with NaN there, a scattered CSV with NaN there, and a scattered CSV
+    without those rows.
+    """
+    lons = np.arange(-130, -118 + 0.125, 0.25)
+    lats = np.arange(35, 45 + 0.125, 0.25)
+    lon2d, lat2d = np.meshgrid(lons, lats)
+    z = -1500 - 300 * np.sin(np.radians(5 * lon2d)) * np.cos(np.radians(5 * lat2d))
+    z[lon2d > east_of] = np.nan
+    df = pd.DataFrame({"lat": lat2d.ravel(), "lon": lon2d.ravel(), "z": z.ravel()})
+    paths = {}
+    for name, frame in (
+        ("gridded", df),
+        ("scattered_nan", df.iloc[1:]),
+        ("scattered_absent", df.dropna().iloc[1:]),
+    ):
+        paths[name] = tmp_path / f"{name}.csv"
+        frame.to_csv(paths[name], index=False)
+    return paths
+
+
+@pytest.mark.parametrize("scattered", ["scattered_nan", "scattered_absent"])
+def test_custom_topography_scattered_water_only(tmp_path, caplog, scattered):
+    """Scattered points that cover only the water build a coastal grid.
+
+    Grid points outside the area the points cover take the depth of the nearest
+    point, like the lateral fill of gridded data with NaN over land.
+    """
+    paths = _coastal_csvs(tmp_path, east_of=-124.5)
+    kwargs = {"nx": 12, "ny": 12, "size_x": 400, "size_y": 400}
+    kwargs.update({"center_lon": -124, "center_lat": 40, "rot": 0})
+    grid_gridded = _custom_grid({"name": "custom", "path": paths["gridded"]}, **kwargs)
+    with caplog.at_level(logging.WARNING):
+        grid = _custom_grid({"name": "custom", "path": paths[scattered]}, **kwargs)
+    assert (
+        "lie outside the area covered by the custom scattered data provided"
+        in caplog.text
+    )
+    assert np.isfinite(grid.ds["h"]).all()
+    water = grid.ds["mask_rho"] == 1
+    npt.assert_allclose(
+        grid.ds["h"].where(water), grid_gridded.ds["h"].where(water), rtol=0.05
+    )
+
+
+@pytest.mark.parametrize(("cells_short", "raises"), [(2, False), (10, True)])
+def test_custom_topography_scattered_water_beyond_extent(
+    tmp_path, caplog, cells_short, raises
+):
+    """Water beyond the extent of scattered points raises unless it is near them.
+
+    The points stop ``cells_short`` grid spacings short of the east edge of an
+    open-ocean grid. Up to 4 grid spacings of water are filled from the nearest
+    point, as where the points and the mask trace a coast differently; beyond that,
+    the depth would be made up, so it raises.
+    """
+    kwargs = {"nx": 20, "ny": 20, "size_x": 200, "size_y": 200}
+    kwargs.update({"center_lon": -140, "center_lat": 10, "rot": 0})
+    east_edge = float(_custom_grid(None, **kwargs).ds["lon_rho"].max()) - 360
+    spacing_deg = 10 / (111.32 * np.cos(np.radians(10)))
+    lons = np.arange(-142, east_edge - cells_short * spacing_deg, 0.05)
+    lats = np.arange(8, 12, 0.05)
+    lon2d, lat2d = np.meshgrid(lons, lats)
+    z = -4000 - 200 * np.sin(np.radians(20 * lon2d)) * np.cos(np.radians(20 * lat2d))
+    df = pd.DataFrame({"lat": lat2d.ravel(), "lon": lon2d.ravel(), "z": z.ravel()})
+    scattered = tmp_path / "scattered.csv"
+    df.iloc[1:].to_csv(scattered, index=False)
+    source = {"name": "custom", "path": scattered}
+    if raises:
+        with pytest.raises(ValueError, match="lie outside the lat/lon extent"):
+            _custom_grid(source, **kwargs)
+    else:
+        with caplog.at_level(logging.WARNING):
+            grid = _custom_grid(source, **kwargs)
+        assert "lie outside the area covered" in caplog.text
+        assert np.isfinite(grid.ds["h"]).all()
+
+
+def test_custom_topography_scattered_stray_points_do_not_widen_extent(tmp_path):
+    """Points far from the grid do not stretch the extent, so water past it raises.
+
+    A survey covers the western part of an open-ocean grid, and two stray points lie
+    about 120 km east of it, beyond the 4 grid spacings that count as near the grid.
+    """
+    kwargs = {"nx": 20, "ny": 20, "size_x": 200, "size_y": 200}
+    kwargs.update({"center_lon": -140, "center_lat": 10, "rot": 0})
+    lons = np.arange(-142, -140.5, 0.05)
+    lats = np.arange(8, 12, 0.05)
+    lon2d, lat2d = np.meshgrid(lons, lats)
+    z = -4000 - 200 * np.sin(np.radians(20 * lon2d)) * np.cos(np.radians(20 * lat2d))
+    survey = pd.DataFrame({"lat": lat2d.ravel(), "lon": lon2d.ravel(), "z": z.ravel()})
+    stray = pd.DataFrame({"lat": [9.0, 11.0], "lon": [-138.0, -138.0], "z": -4000.0})
+    path = tmp_path / "survey_and_strays.csv"
+    pd.concat([survey, stray]).to_csv(path, index=False)
+    with pytest.raises(ValueError, match="by more than 4 grid spacings"):
+        _custom_grid({"name": "custom", "path": path}, **kwargs)
+
+
+def test_custom_topography_scattered_grid_inside_hole_raises(tmp_path):
+    """A grid inside a hole in the data, with no point within 4 spacings, raises.
+
+    The data surrounds the grid, so its extent covers it, but the nearest point is
+    about 60 km past the grid's edge, beyond 4 grid spacings (40 km).
+    """
+    kwargs = {"nx": 20, "ny": 20, "size_x": 200, "size_y": 200}
+    kwargs.update({"center_lon": -140, "center_lat": 10, "rot": 0})
+    lon2d, lat2d = np.meshgrid(np.arange(-143, -137, 0.05), np.arange(7, 13, 0.05))
+    hole = (np.abs(lon2d + 140) < 1.5) & (np.abs(lat2d - 10) < 1.5)
+    lon, lat = lon2d[~hole], lat2d[~hole]
+    z = -4000 - 200 * np.sin(np.radians(20 * lon)) * np.cos(np.radians(20 * lat))
+    path = tmp_path / "hole.csv"
+    pd.DataFrame({"lat": lat, "lon": lon, "z": z}).to_csv(path, index=False)
+    with pytest.raises(ValueError, match="lie within 4 grid spacings of it"):
+        _custom_grid({"name": "custom", "path": path}, **kwargs)
+
+
+@pytest.mark.parametrize(("cells_short", "raises"), [(1, False), (3, False), (6, True)])
+def test_custom_topography_sparse_scattered_beyond_extent(
+    tmp_path, caplog, cells_short, raises
+):
+    """For data 2 times coarser than the grid, the distance past the extent counts.
+
+    Points 2 grid spacings apart stop ``cells_short`` grid spacings short of the
+    east edge of an open-ocean grid. The nearest point to a cell just past the edge
+    can be farther than the cell lies past the edge, so only the latter is checked:
+    up to 4 grid spacings are filled from the nearest point, and farther raises.
+    Data this dense does not trigger the warning about points far from the data.
+    """
+    kwargs = {"nx": 50, "ny": 50, "size_x": 100, "size_y": 100}
+    kwargs.update({"center_lon": -140, "center_lat": 10, "rot": 0})
+    east_edge = float(_custom_grid(None, **kwargs).ds["lon_rho"].max()) - 360
+    spacing_lat = 2 / 111.32
+    spacing_lon = spacing_lat / np.cos(np.radians(10))
+    east_stop = east_edge - cells_short * spacing_lon
+    lons = east_stop - np.arange(0, 1.4, 2 * spacing_lon)[::-1]
+    lats = np.arange(9.3, 10.7 + 1e-9, 2 * spacing_lat)
+    lon2d, lat2d = np.meshgrid(lons, lats)
+    z = -4000 - 200 * np.sin(np.radians(20 * lon2d)) * np.cos(np.radians(20 * lat2d))
+    df = pd.DataFrame({"lat": lat2d.ravel(), "lon": lon2d.ravel(), "z": z.ravel()})
+    scattered = tmp_path / "coarse.csv"
+    df.iloc[1:].to_csv(scattered, index=False)
+    source = {"name": "custom", "path": scattered}
+    if raises:
+        with pytest.raises(ValueError, match="by more than 4 grid spacings"):
+            _custom_grid(source, **kwargs)
+    else:
+        with caplog.at_level(logging.WARNING):
+            grid = _custom_grid(source, **kwargs)
+        assert "lie outside the area covered" in caplog.text
+        assert "farther from the nearest point" not in caplog.text
+        assert np.isfinite(grid.ds["h"]).all()
+
+
+def test_custom_topography_scattered_across_seam(tmp_path, caplog, monkeypatch):
+    """Global scattered points are interpolated across the longitude seam.
+
+    The points end at -179.875 and 179.875, so grid points near 180 lie between
+    the two ends; only the points near the grid are triangulated.
+    """
+    import roms_tools.setup.topography as topography
+
+    lons = np.arange(-179.875, 180, 0.25)
+    lats = np.arange(-5, 5 + 0.125, 0.25)
+    lon2d, lat2d = np.meshgrid(lons, lats)
+    z = -3000 - 500 * np.sin(np.radians(3 * lon2d)) * np.cos(np.radians(3 * lat2d))
+    df = pd.DataFrame({"lat": lat2d.ravel(), "lon": lon2d.ravel(), "z": z.ravel()})
+    gridded, scattered = tmp_path / "gridded.csv", tmp_path / "scattered.csv"
+    df.to_csv(gridded, index=False)
+    df.iloc[1:].to_csv(scattered, index=False)
+
+    tree_sizes = []
+    build = topography.build_kdtree_from_latlon
+
+    def recording_build(lat, lon):
+        tree_sizes.append(len(lat))
+        return build(lat, lon)
+
+    monkeypatch.setattr(topography, "build_kdtree_from_latlon", recording_build)
+    kwargs = {"center_lon": 180, "center_lat": 0, "rot": 0}
+    with caplog.at_level(logging.WARNING):
+        grid = _custom_grid({"name": "custom", "path": scattered}, **kwargs)
+    assert "lie outside the area covered" not in caplog.text
+    assert max(tree_sizes) < len(df) / 10
+    grid_gridded = _custom_grid({"name": "custom", "path": gridded}, **kwargs)
+    npt.assert_allclose(grid.ds["h"], grid_gridded.ds["h"], rtol=0.01)
+
+
+def test_custom_topography_scattered_scaled_at_high_latitude():
+    """Irregular points at high latitude are triangulated in distance, not degrees.
+
+    At 70 N, triangles drawn in raw degrees are stretched north-south by about
+    1 / cos(70) = 3 and interpolate 60 km bathymetry features less accurately: the
+    RMS error is about 67 m without the longitude scaling and 43 m with it.
+    """
+    lat0, feature = 70.0, 60e3
+    cos0 = np.cos(np.radians(lat0))
+
+    def to_latlon(x, y):
+        return lat0 + np.degrees(y / R_EARTH), np.degrees(x / (R_EARTH * cos0))
+
+    def depth(lat, lon):
+        x = np.radians(lon) * R_EARTH * np.cos(np.radians(lat))
+        y = np.radians(lat - lat0) * R_EARTH
+        k = 2 * np.pi / feature
+        return -3000 - 500 * np.sin(k * x) * np.sin(k * y)
+
+    rng = np.random.default_rng(0)
+    lat, lon = to_latlon(*rng.uniform(-200e3, 200e3, (2, 4000)))
+    points = ScatteredTopography(lat=lat, lon=lon, z=depth(lat, lon))
+    tlat, tlon = to_latlon(*np.meshgrid(*[np.linspace(-150e3, 150e3, 40)] * 2))
+    dims = ("eta_rho", "xi_rho")
+    target_coords = {
+        "lat": xr.DataArray(tlat, dims=dims),
+        "lon": xr.DataArray(tlon, dims=dims),
+        "mask": None,
+    }
+    spacing = xr.DataArray(np.full(tlat.shape, 7.7e3), dims=dims)
+    h = _make_raw_topography_from_points(points, target_coords, spacing).values
+    rms = np.sqrt(np.mean((-h - depth(tlat, tlon)) ** 2))
+    assert rms < 55
+
+
+def _compare_axes(grid, **kwargs):
+    """Run plot_compare and return its data and grid panels."""
+    plt.close("all")
+    grid.plot_compare(**kwargs)
+    ax_data, ax_grid = plt.gcf().axes[:2]
+    return ax_data, ax_grid
+
+
+@pytest.mark.parametrize("include_data_points", [False, True])
+@pytest.mark.parametrize("fmt", ["gridded_csv", "gridded_netcdf", "scattered"])
+def test_custom_topography_plot_compare(tmp_path, fmt, include_data_points):
+    """Both panels show the grid's own map extent and share one color scale."""
+    df, csv, nc = _custom_bathymetry((-25, -5), (60, 70), 0.25, tmp_path)
+    path = {"gridded_csv": csv, "gridded_netcdf": nc}.get(fmt)
+    if fmt == "scattered":
+        path = tmp_path / "thinned.csv"
+        df[np.random.default_rng(0).random(len(df)) > 0.1].to_csv(path, index=False)
+    grid = _custom_grid({"name": "custom", "path": path})
+
+    plt.close("all")
+    grid.plot()
+    grid_xlim, grid_ylim = plt.gcf().axes[0].get_xlim(), plt.gcf().axes[0].get_ylim()
+
+    save_path = tmp_path / "compare.png"
+    ax_data, ax_grid = _compare_axes(
+        grid, include_data_points=include_data_points, save_path=str(save_path)
+    )
+    assert save_path.exists()
+    # The data around the grid, and the data points, do not widen either panel
+    for ax in (ax_data, ax_grid):
+        npt.assert_allclose(ax.get_xlim(), grid_xlim)
+        npt.assert_allclose(ax.get_ylim(), grid_ylim)
+
+    data_type = QuadMesh if fmt.startswith("gridded") else PathCollection
+    (data_artist,) = [c for c in ax_data.collections if isinstance(c, data_type)]
+    (h_mesh,) = [c for c in ax_grid.collections if isinstance(c, QuadMesh)]
+    assert data_artist.norm.vmin == h_mesh.norm.vmin
+    assert data_artist.norm.vmax == h_mesh.norm.vmax
+    points = [c for c in ax_grid.collections if isinstance(c, PathCollection)]
+    assert len(points) == int(include_data_points)
+    plt.close("all")
+
+
+@pytest.mark.parametrize("fmt", ["gridded", "scattered"])
+def test_custom_topography_plot_compare_thins_many_points(tmp_path, monkeypatch, fmt):
+    """More points than MAX_COMPARISON_POINTS are thinned, and the title says so."""
+    df, csv, _ = _custom_bathymetry((-25, -5), (60, 70), 0.25, tmp_path)
+    path = csv
+    if fmt == "scattered":
+        path = tmp_path / "thinned.csv"
+        df[np.random.default_rng(0).random(len(df)) > 0.1].to_csv(path, index=False)
+    grid = _custom_grid({"name": "custom", "path": path})
+    monkeypatch.setattr(roms_tools.plot, "MAX_COMPARISON_POINTS", 200)
+
+    ax_data, ax_grid = _compare_axes(grid, include_data_points=True)
+    assert "every" in ax_data.get_title()
+    (points,) = [c for c in ax_grid.collections if isinstance(c, PathCollection)]
+    assert 0 < len(points.get_offsets()) <= 200
+    plt.close("all")
+
+
+def test_plot_compare_needs_custom_topography(tmp_path):
+    _, _, nc = _custom_bathymetry((-25, -5), (60, 70), 0.25, tmp_path)
+    grid = _custom_grid({"name": "SRTM15", "path": nc})
+    with pytest.raises(ValueError, match='topography_source name "custom"'):
+        grid.plot_compare()
+
+
+def test_custom_topography_plot_compare_grays_only_land(tmp_path):
+    """Only land is gray on the data panel, also where water lies off the color scale.
+
+    On a rotated grid, the data panel shows water outside the grid's lat/lon box,
+    which can lie outside the color scale; it is clipped, not drawn as land.
+    """
+    df, _, _ = _custom_bathymetry((-25, -5), (60, 70), 0.25, tmp_path)
+    island = (df["lon"].sub(-15).abs() <= 0.5) & (df["lat"].sub(65).abs() <= 0.25)
+    df.loc[island, "z"] = 100.0
+    path = tmp_path / "island.csv"
+    df.to_csv(path, index=False)
+    grid = _custom_grid({"name": "custom", "path": path})
+
+    ax_data, _ = _compare_axes(grid)
+    (mesh,) = [c for c in ax_data.collections if isinstance(c, QuadMesh)]
+    gray = np.ma.count_masked(np.ma.masked_invalid(mesh.get_array()))
+    assert gray == island.sum()
+    plt.close("all")

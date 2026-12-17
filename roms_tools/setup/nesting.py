@@ -14,6 +14,7 @@ from roms_tools.setup.utils import (
     Timed,
     check_and_set_boundaries,
     get_boundary_coords,
+    handle_boundaries,
 )
 from roms_tools.utils import (
     DEFAULT_NETCDF_FORMAT,
@@ -670,7 +671,9 @@ def modify_child_mask(
     )
     attrs = child_grid_ds["mask_rho"].attrs
 
-    child_grid_ds["mask_rho"] = xr.where(child_mask >= 0.5, 1, 0).astype("int32")
+    mask = xr.where(child_mask >= 0.5, 1, 0).astype("int32")
+    # mask edge points that have land just inside them
+    child_grid_ds["mask_rho"] = mask * handle_boundaries(mask.copy())
     child_grid_ds["mask_rho"].attrs = attrs
 
     return child_grid_ds

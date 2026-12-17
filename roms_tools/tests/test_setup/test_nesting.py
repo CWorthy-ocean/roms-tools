@@ -993,6 +993,16 @@ class TestNesting:
                 err_msg=f"{direction} edge was not blended into the parent",
             )
 
+    def test_velocity_masks_follow_the_aligned_mask(self, coastal_child_grid):
+        """`align_grids` re-derives `mask_u` and `mask_v` from the blended `mask_rho`.
+
+        The blend changes `mask_rho` near the open edges of this pair. Stale velocity
+        masks would be saved with the child grid and read by the child's own forcing.
+        """
+        expected = add_velocity_masks(coastal_child_grid.ds.copy())
+        for name in ("mask_u", "mask_v"):
+            xr.testing.assert_equal(coastal_child_grid.ds[name], expected[name])
+
     @pytest.mark.parametrize(
         "child_grid_fixture, parent_grid_fixture",
         [

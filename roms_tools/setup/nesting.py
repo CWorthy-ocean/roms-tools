@@ -9,6 +9,7 @@ from scipy.interpolate import LinearNDInterpolator, griddata, interp1d
 from scipy.spatial import Delaunay, QhullError
 
 from roms_tools.setup.grid import Grid
+from roms_tools.setup.mask import add_velocity_masks
 from roms_tools.setup.topography import clip_depth
 from roms_tools.setup.utils import (
     Timed,
@@ -92,8 +93,9 @@ def align_grids(
         verbose=verbose,
     )
 
-    # re-coarsen new mask
+    # re-derive the coarse and velocity masks from the new mask
     child_grid._coarsen()
+    add_velocity_masks(child_grid.ds)
 
     # Call Grid update_topography, then modify the child topography:
     child_grid.ds = _apply_child_modification(

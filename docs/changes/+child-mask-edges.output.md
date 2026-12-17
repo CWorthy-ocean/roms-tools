@@ -1,0 +1,1 @@
+`align_grids` no longer leaves wet child boundary points with land just inside them, where ROMS's Flather boundary condition pulls the sea level to 0. These points are now land, so child masks, and depths near them, can change along the edges.

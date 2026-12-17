@@ -697,6 +697,21 @@ class TestModifyChid:
         xr.testing.assert_allclose(modified_grid_ds.h, h_original)
         xr.testing.assert_allclose(modified_grid_ds.mask_rho, mask_original)
 
+    def test_no_wet_edge_point_with_land_inside(self):
+        """Edge points that only the parent mask makes wet stay land."""
+        lon, lat = np.meshgrid(np.arange(100.0), np.arange(100.0))
+        dims = ("eta_rho", "xi_rho")
+        child_ds = xr.Dataset(
+            {"mask_rho": (dims, (lon < 50).astype("int32"))},
+            coords={"lon_rho": (dims, lon), "lat_rho": (dims, lat)},
+        )
+        parent_ds = child_ds.copy(deep=True)
+        parent_ds["mask_rho"][-1] = 1
+
+        mask = modify_child_mask(parent_ds, child_ds).mask_rho
+
+        np.testing.assert_array_equal(mask[-1], mask[-2])
+
     def test_modification_only_along_boundaries(self, big_grid, small_grid):
         """Test that modifications to the child grid's topography and mask occur only
         along the boundaries, leaving the interior unchanged.

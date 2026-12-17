@@ -42,6 +42,8 @@ def align_grids(
     the following steps:
 
        1. Adjusts the child mask to ensure consistency with the parent mask.
+       2. Recomputes the coarse mask and the u- and v-point masks (``mask_coarse``,
+          ``mask_u`` and ``mask_v``) from the new ``mask_rho``.
 
     To update the child grid topography, this function performs the following operations:
 

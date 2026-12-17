@@ -1,1 +1,0 @@
-`align_grids` now updates the child grid's `mask_u` and `mask_v` along with `mask_rho`; they kept their old values, so the saved child grid and the velocities in its forcing used masks that disagreed with `mask_rho` near the open boundaries.

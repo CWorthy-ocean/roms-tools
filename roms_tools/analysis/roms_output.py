@@ -26,6 +26,100 @@ from roms_tools.utils import (
     unchunk_dask,
 )
 
+_LON_TOL: Final[float] = 1e-6
+"""Tolerance (degrees) for comparing longitude spans in ``_target_longitude_bounds``."""
+
+
+def _target_longitude_bounds(lon: np.ndarray, straddle: bool) -> tuple[float, float]:
+    """Return the longitude bounds of the regular target grid for ``ROMSOutput.regrid``.
+
+    The bounds start from the existing rule: the minimum and maximum of ``lon_rho``,
+    shifted to [-180, 180] when ``straddle`` is True. When those bounds span more
+    longitude than the domain covers on the circle, the seam of the file's longitude
+    convention cuts through the domain (for example, a domain crossing the
+    antimeridian stored in [-180, 180)). The bounds are then replaced by the
+    shortest arc that contains every ``lon_rho`` value, written as an increasing
+    interval: in [-180, 180] when the arc contains the Greenwich meridian, and in
+    [0, 360] otherwise, the same conventions a generated ``Grid`` uses. In that case
+    the bounds are whole degrees, snapped outward exactly from the stored values;
+    ``generate_coordinate_range`` snaps bounds to whole degrees in the same way.
+
+    A domain whose longitudes cover the whole circle (for example, a grid
+    containing a pole) has no shortest arc; it keeps the existing bounds, which
+    must then span at most 360 degrees.
+
+    Parameters
+    ----------
+    lon : np.ndarray
+        Longitudes of the rho points, in degrees east.
+    straddle : bool
+        The grid's ``straddle`` attribute.
+
+    Returns
+    -------
+    tuple[float, float]
+        Increasing lower and upper longitude bounds, in degrees east.
+
+    Raises
+    ------
+    ValueError
+        If ``lon`` holds non-finite values, or if the domain covers the whole
+        circle and its longitudes span more than 360 degrees.
+    """
+    lon = np.asarray(lon, dtype=np.float64)
+    if lon.size == 0 or not np.all(np.isfinite(lon)):
+        raise ValueError("lon_rho must contain only finite longitudes.")
+
+    shifted = np.where(lon > 180, lon - 360, lon) if straddle else lon
+    lon_min, lon_max = float(shifted.min()), float(shifted.max())
+
+    # Shortest arc containing every longitude: the complement of the largest gap
+    # between consecutive longitudes on the circle.
+    flat = lon.ravel()
+    mods = np.mod(flat, 360.0)
+    order = np.argsort(mods, kind="stable")
+    points = mods[order]
+    gaps = np.diff(np.append(points, points[0] + 360.0))
+    i_gap = int(np.argmax(gaps))
+    width = 360.0 - float(gaps[i_gap])
+
+    # Largest longitude step between neighbouring rho points. A gap no larger
+    # than this step lies inside the domain, so the domain covers the circle.
+    step = 0.0
+    for axis in range(lon.ndim):
+        if lon.shape[axis] > 1:
+            d = np.mod(np.diff(lon, axis=axis) + 180.0, 360.0) - 180.0
+            step = max(step, float(np.abs(d).max()))
+
+    if float(gaps[i_gap]) <= step + _LON_TOL:
+        if lon_max - lon_min > 360.0 + _LON_TOL:
+            raise ValueError(
+                "lon_rho covers the whole circle but spans "
+                f"{lon_max - lon_min:.6f} degrees; cannot build a target "
+                "longitude axis of at most 360 degrees."
+            )
+        return lon_min, lon_max
+
+    if lon_max - lon_min <= width + _LON_TOL:
+        return lon_min, lon_max
+
+    # The arc runs from the stored value after the gap to the stored value before
+    # it. Each end is snapped outward to a whole degree on the stored value itself
+    # and then moved by a whole multiple of 360 degrees, so no rounding from adding
+    # 360 or from the arc width can move a bound across a whole degree.
+    v_start = float(flat[order[(i_gap + 1) % points.size]])
+    v_end = float(flat[order[i_gap]])
+    start = np.floor(v_start) + 360.0 * np.round(
+        (points[(i_gap + 1) % points.size] - v_start) / 360.0
+    )
+    end = np.ceil(v_end) + 360.0 * np.round((points[i_gap] - v_end) / 360.0)
+    if i_gap != points.size - 1:  # the arc passes 360 degrees
+        end += 360.0
+    if end > 360.0:  # the arc contains the Greenwich meridian
+        start -= 360.0
+        end -= 360.0
+    return float(start), float(end)
+
 
 @dataclass(kw_only=True)
 class ROMSOutput(ROMSDataset):
@@ -541,15 +635,15 @@ class ROMSOutput(ROMSDataset):
 
         def _prepare_horizontal_grid() -> dict[str, xr.DataArray]:
             lat = self.grid.ds["lat_rho"]
-            lon = self.grid.ds["lon_rho"]
-            if self.grid.straddle:
-                lon = xr.where(lon > 180, lon - 360, lon)
+            lon_min, lon_max = _target_longitude_bounds(
+                self.grid.ds["lon_rho"].values, self.grid.straddle
+            )
 
             hres = horizontal_resolution or infer_nominal_horizontal_resolution(
                 self.grid.ds
             )
             lons = xr.DataArray(
-                generate_coordinate_range(float(lon.min()), float(lon.max()), hres),
+                generate_coordinate_range(lon_min, lon_max, hres),
                 dims=["lon"],
                 attrs={"units": "°E"},
             )

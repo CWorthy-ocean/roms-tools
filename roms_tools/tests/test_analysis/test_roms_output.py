@@ -521,6 +521,19 @@ def test_regrid_with_custom_depth_levels(roms_output_fixture, request):
     np.allclose(ds_regridded.depth, depth_levels, atol=0.0)
 
 
+@pytest.mark.skipif(xesmf is None, reason="xesmf required")
+def test_regrid_masks_depths_below_seafloor(roms_output_from_restart_file):
+    # The East Pacific bathymetry spans about 4497-4782 m, so 5000 m lies below the
+    # seafloor everywhere and 4000 m lies above it everywhere.
+    temp = roms_output_from_restart_file.regrid(
+        var_names=["temp"], depth_levels=[10, 4000, 5000]
+    )["temp"]
+    surface = temp.sel(depth=10).notnull()
+    assert surface.any()
+    assert temp.sel(depth=5000).isnull().all()
+    assert (temp.sel(depth=4000).notnull() == surface).all()
+
+
 @pytest.fixture
 def roms_output_with_cdr_vars(roms_output_from_two_restart_files):
     """Adds minimal CDR variables to the ROMSOutput dataset."""

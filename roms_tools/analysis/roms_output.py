@@ -652,7 +652,10 @@ class ROMSOutput(ROMSDataset):
                         target_depth_coords=depth_levels,
                         mask_edges=False,
                     )
-                    ds[var] = regridded.where(regridded.depth < h)
+                    # Mask target depths at or below the seafloor. depth_levels and h
+                    # are both positive-down depths in meters, so the comparison is
+                    # between depths, whatever coordinate labels the depth axis.
+                    ds[var] = regridded.where(depth_levels < h)
                     ds[var].attrs = attrs
             ds = ds.assign_coords({"depth": depth_levels})
 

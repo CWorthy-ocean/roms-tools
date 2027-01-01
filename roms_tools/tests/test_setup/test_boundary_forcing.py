@@ -1740,6 +1740,59 @@ def test_bgc_bc_mld_mix_homogenises_the_physics_mixed_layer(tmp_path, use_dask):
     assert fallback.ds.attrs["bgc_time_axis"] == "source"
 
 
+def test_bgc_bc_mld_mix_abs_time_matches_density_mld(tmp_path, use_dask):
+    """``mld_mix`` writes ``abs_time`` like ``density_mld``: the physics (GLORYS)
+    time encoding must not leak through the target mixed layer depth into the BGC
+    output, so the saved ``abs_time`` has the same dtype, units and calendar.
+    """
+    grid = Grid(
+        nx=3,
+        ny=3,
+        size_x=400,
+        size_y=400,
+        center_lon=-8,
+        center_lat=58,
+        rot=0,
+        N=3,
+        theta_s=5.0,
+        theta_b=2.0,
+        hc=250.0,
+    )
+    fname_phys = Path(download_test_data("GLORYS_NA_2012.nc"))
+    fname_bgc = _write_stratified_unified_source(tmp_path / "unified_stratified.nc")
+    physics_bc = BoundaryForcingSource(
+        grid=grid,
+        start_time=datetime(2012, 1, 1),
+        end_time=datetime(2012, 12, 31),
+        source={"path": fname_phys, "name": "GLORYS"},
+        type="physics",
+        apply_2d_horizontal_fill=False,
+        regrid_method="scipy",
+        use_dask=use_dask,
+    )
+    # The premise: the physics abs_time carries the source file's time encoding.
+    assert "units" in physics_bc.ds["abs_time"].encoding
+    kwargs = dict(
+        grid=grid,
+        start_time=datetime(2012, 1, 1),
+        end_time=datetime(2012, 12, 31),
+        source={"path": fname_bgc, "name": "UNIFIED", "climatology": True},
+        type="bgc",
+        apply_2d_horizontal_fill=True,
+        use_dask=use_dask,
+        physics_forcing=physics_bc,
+    )
+    saved = {}
+    for method in ("density_mld", "mld_mix"):
+        bc = BoundaryForcingSource(bgc_interpolation_method=method, **kwargs)
+        assert bc.ds["abs_time"].encoding == {}, method
+        (path,) = bc.save(tmp_path / f"bgc_{method}", group=False)
+        with xr.open_dataset(path, decode_times=False) as ds:
+            saved[method] = (ds["abs_time"].dtype, dict(ds["abs_time"].attrs))
+    assert saved["mld_mix"] == saved["density_mld"]
+    assert saved["mld_mix"][0] == np.float64
+
+
 def test_bgc_source_names_match_the_dataset_map():
     """Construction-time validation and load-time lookup must accept the same names.
 

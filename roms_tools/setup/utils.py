@@ -1827,7 +1827,11 @@ def mix_down_mixed_layer(
         output_dtypes=[float],
     )
     in_ml = (np.abs(target_depth) <= target_mld) & mean.notnull()
-    out = xr.where(in_ml, mean, regridded)
+    # Take the coordinates from ``regridded`` (the BGC tracer), not from the
+    # condition: ``in_ml`` carries the physics ``time`` coordinate of
+    # ``target_mld``, whose source encoding (e.g. GLORYS float32 "hours since
+    # 1950-01-01") would otherwise reach the saved ``abs_time``.
+    out = regridded.where(~in_ml, mean)
     return out.transpose(*regridded.dims, ...).assign_attrs(regridded.attrs)
 
 

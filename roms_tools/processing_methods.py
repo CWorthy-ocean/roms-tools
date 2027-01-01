@@ -57,6 +57,9 @@ class BgcInterpMethod(StrEnum):
     depth = "depth"
     density = "density"
     density_mld = "density_mld"
+    # Depth interpolation, then the target mixed layer homogenised with the
+    # depth-mean of the source profile over it (inventory-preserving).
+    mld_mix = "mld_mix"
 
 
 # ---------------------------------------------------------------------------
@@ -117,7 +120,8 @@ EXTRAP_METHODS: frozenset[str] = frozenset(str(m) for m in ExtrapMethod)
 REGRID_METHODS: frozenset[str] = frozenset(str(m) for m in RegridEngine)
 
 #: Allowed values for the ``bgc_interpolation_method`` selector (kept as a tuple to
-#: preserve the original error-message ordering: depth, density, density_mld).
+#: preserve the original error-message ordering: depth, density, density_mld,
+#: mld_mix).
 BGC_INTERPOLATION_METHODS: tuple[str, ...] = tuple(str(m) for m in BgcInterpMethod)
 
 

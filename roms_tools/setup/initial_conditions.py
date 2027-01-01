@@ -59,6 +59,7 @@ from roms_tools.setup.utils import (
     check_source_coverage,
     companions_derive_from_physics_ts,
     compute_barotropic_velocity,
+    compute_target_mld,
     deserialize_forcing_data,
     drop_source_encoding_attrs,
     fill_nans_over_land,
@@ -69,6 +70,7 @@ from roms_tools.setup.utils import (
     get_variable_metadata,
     materialize_before_check,
     materialize_physics_ts,
+    mix_down_mixed_layer,
     nan_check_batch,
     pop_grid_data,
     preflight_esper_sources,
@@ -187,7 +189,7 @@ class InitialConditionsSource:
             velocities, temp, salt, ...) is skipped entirely, so multiple BGC
             sources for one initial-condition snapshot no longer each pay for a
             redundant full-physics regrid.
-          - ``ESPER`` derivation and ``"density"``/``"density_mld"`` vertical
+          - ``ESPER`` derivation and ``"density"``/``"density_mld"``/``"mld_mix"`` vertical
             interpolation read ``physics_forcing.ds["temp"]``/``["salt"]`` and
             ``physics_forcing.ds_depth_coords`` directly, lazily (no ``.load()``/
             ``.compute()``), instead of this object's own (nonexistent) physics pass.
@@ -245,11 +247,17 @@ class InitialConditionsSource:
           target's, and below the MLD the tracer is interpolated 1:1 in depth. This keeps
           the mixed layers aligned while preserving the absolute depth of sub-mixed-layer
           features, and avoids the surface degeneracy of pure density space.
+        - ``"mld_mix"``: linear interpolation in depth, then the physics (target) mixed
+          layer, found from the physics T/S, is set to the depth-mean of the source
+          profile over it. Nothing below the target MLD moves, and the column inventory
+          of the depth-interpolated source is kept: a target mixed layer deeper than
+          the source's carries the mean of the water it entrained; a shallower one
+          leaves the rest of the source mixed layer in place.
 
-        ``"density"`` and ``"density_mld"`` only apply when ``type="bgc"``, the
-        physics source is a lat/lon dataset (not a ROMS restart), and the BGC source
-        carries temperature/salinity (e.g. the unified dataset's ``temp_WOA``/
-        ``salt_WOA``); otherwise interpolation falls back to depth space and notes in
+        ``"density"``, ``"density_mld"`` and ``"mld_mix"`` only apply when
+        ``type="bgc"``, the physics source is a lat/lon dataset (not a ROMS restart),
+        and the BGC source carries temperature/salinity (e.g. the unified dataset's
+        ``temp_WOA``/``salt_WOA``); otherwise interpolation falls back to depth space and notes in
         the log. Interpolation uses ``xgcm.Grid.transform`` with the linear method
         inside the source range and edge-value extrapolation outside
         (``mask_edges=False``).
@@ -376,8 +384,8 @@ class InitialConditionsSource:
     bypass_validation: bool = False
     """Whether to skip validation checks in the processed data."""
     bgc_interpolation_method: str = "depth"
-    """Vertical interpolation method for BGC tracers: ``"depth"``, ``"density"``, or
-    ``"density_mld"``."""
+    """Vertical interpolation method for BGC tracers: ``"depth"``, ``"density"``,
+    ``"density_mld"``, or ``"mld_mix"``."""
     use_vars: list[str] | None = None
     """Optional down-selection of the BGC variables written from ``source`` (only
     applies when ``type="bgc"``). When set, only these variables are kept
@@ -1005,6 +1013,7 @@ class InitialConditionsSource:
 
                 source_coord = None
                 target_coord = None
+                mix_mld = None
                 if method != "depth":
                     temp_key, salt_key = ts_keys
                     s_dim = next(
@@ -1024,16 +1033,34 @@ class InitialConditionsSource:
                         target_depth=self.ds_depth_coords[f"layer_depth_{location}"],
                         target_depth_dim=s_dim,
                     )
+                    if method == "mld_mix":
+                        mix_mld, _ = compute_target_mld(
+                            processed_fields["temp"],
+                            processed_fields["salt"],
+                            self.ds_depth_coords[f"layer_depth_{location}"],
+                            s_dim,
+                        )
 
                 for var_name in tracer_vars:
                     if var_name not in processed_fields:
                         continue
                     if method != "depth":
-                        processed_fields[var_name] = vertical_regrid.apply(
+                        regridded = vertical_regrid.apply(
                             processed_fields[var_name],
                             source_depth_coords=source_coord,
                             target_depth_coords=target_coord,
                         )
+                        if mix_mld is not None:
+                            regridded = mix_down_mixed_layer(
+                                regridded,
+                                processed_fields[var_name],
+                                source_coord,
+                                data.dim_names["depth"],
+                                target_coord,
+                                s_dim,
+                                mix_mld,
+                            )
+                        processed_fields[var_name] = regridded
                     else:
                         processed_fields[var_name] = vertical_regrid.apply(
                             processed_fields[var_name],
@@ -1973,7 +2000,7 @@ class InitialConditions:
         given.
     bgc_interpolation_method : str, optional
         Wrapper-level default vertical interpolation method for BGC tracers
-        (``"depth"``, ``"density"``, or ``"density_mld"``); see
+        (``"depth"``, ``"density"``, ``"density_mld"``, or ``"mld_mix"``); see
         :class:`InitialConditionsSource` for the full description. Overridden
         per-source by that source's own ``bgc_interpolation_method`` entry.
 

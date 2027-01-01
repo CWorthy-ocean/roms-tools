@@ -62,7 +62,12 @@ class TestRegistryIsSingleSourceOfTruth:
         assert XESMF_PREFILL_METHODS == {"inverse_dist", "nearest_s2d", "creep_fill"}
         assert EXTRAP_METHODS == {"inverse_dist", "nearest_s2d", "creep_fill"}
         assert REGRID_METHODS == {"auto", "xesmf", "scipy"}
-        assert BGC_INTERPOLATION_METHODS == ("depth", "density", "density_mld")
+        assert BGC_INTERPOLATION_METHODS == (
+            "depth",
+            "density",
+            "density_mld",
+            "mld_mix",
+        )
 
 
 class TestCreepFill:

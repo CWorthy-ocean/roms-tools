@@ -56,6 +56,7 @@ from roms_tools.setup.utils import (
     check_and_set_boundaries,
     companions_derive_from_physics_ts,
     compute_barotropic_velocity,
+    compute_target_mld,
     cycle_to_times,
     deserialize_forcing_data,
     drop_source_encoding_attrs,
@@ -69,6 +70,7 @@ from roms_tools.setup.utils import (
     group_dataset,
     materialize_before_check,
     materialize_physics_ts,
+    mix_down_mixed_layer,
     month_aligned_time_chunks,
     nan_check_batch,
     physics_time_view,
@@ -266,9 +268,16 @@ class BoundaryForcingSource:
           and below the MLD the tracer is interpolated 1:1 in depth. This keeps the mixed
           layers aligned while preserving the absolute depth of sub-mixed-layer features,
           and avoids the surface degeneracy of pure density space.
+        - ``"mld_mix"``: linear interpolation in depth, then the physics (target) mixed
+          layer, found from the ``physics_forcing`` T/S for every record, is set to the
+          depth-mean of the source profile over it. Nothing below the target MLD moves,
+          and the column inventory of the depth-interpolated source is kept: a target
+          mixed layer deeper than the source's carries the mean of the water it
+          entrained; a shallower one leaves the rest of the source mixed layer in place.
 
-        ``"density"`` and ``"density_mld"`` require ``physics_forcing`` and a BGC source
-        carrying temperature/salinity; otherwise interpolation falls back to depth space.
+        ``"density"``, ``"density_mld"`` and ``"mld_mix"`` require ``physics_forcing``
+        and a BGC source carrying temperature/salinity; otherwise interpolation falls
+        back to depth space.
         Interpolation uses ``xgcm.Grid.transform`` with the linear method inside the
         source range and edge-value extrapolation outside (``mask_edges=False``).
 
@@ -361,8 +370,8 @@ class BoundaryForcingSource:
     interpolate at the exact simulation end boundary. If False, select only records
     at or before end_time."""
     bgc_interpolation_method: str = "depth"
-    """Vertical interpolation method for BGC tracers: ``"depth"``, ``"density"``, or
-    ``"density_mld"``."""
+    """Vertical interpolation method for BGC tracers: ``"depth"``, ``"density"``,
+    ``"density_mld"``, or ``"mld_mix"``."""
     physics_forcing: "BoundaryForcingSource | None" = None
     """Physics BoundaryForcingSource object supplying T/S for density-based BGC interpolation."""
     use_vars: list[str] | None = None
@@ -683,14 +692,17 @@ class BoundaryForcingSource:
 
                     source_coord = None
                     target_coord = None
+                    mix_mld = None
                     if method != BgcInterpMethod.depth:
-                        source_coord, target_coord = self._place_bgc_on_physics_time(
-                            method,
-                            direction,
-                            bdry_data,
-                            processed_fields,
-                            tracer_vars,
-                            aux_ts_vars,
+                        source_coord, target_coord, mix_mld = (
+                            self._place_bgc_on_physics_time(
+                                method,
+                                direction,
+                                bdry_data,
+                                processed_fields,
+                                tracer_vars,
+                                aux_ts_vars,
+                            )
                         )
                         on_physics_time = True
 
@@ -698,11 +710,26 @@ class BoundaryForcingSource:
                         if var_name not in processed_fields:
                             continue
                         if method != BgcInterpMethod.depth:
-                            processed_fields[var_name] = vertical_regrid.apply(
+                            regridded = vertical_regrid.apply(
                                 processed_fields[var_name],
                                 source_depth_coords=source_coord,
                                 target_depth_coords=target_coord,
                             )
+                            if mix_mld is not None:
+                                regridded = mix_down_mixed_layer(
+                                    regridded,
+                                    processed_fields[var_name],
+                                    source_coord,
+                                    bdry_data.dim_names["depth"],
+                                    target_coord,
+                                    next(
+                                        d
+                                        for d in target_coord.dims
+                                        if d.startswith("s_")
+                                    ),
+                                    mix_mld,
+                                )
+                            processed_fields[var_name] = regridded
                         else:
                             processed_fields[var_name] = vertical_regrid.apply(
                                 processed_fields[var_name],
@@ -845,9 +872,11 @@ class BoundaryForcingSource:
         processed_fields: dict,
         tracer_vars: list[str],
         aux_ts_vars: list[str],
-    ) -> tuple[xr.DataArray, xr.DataArray]:
+    ) -> tuple[xr.DataArray, xr.DataArray, xr.DataArray | None]:
         """Put the BGC fields on the physics time axis and build the per-record vertical
-        coordinates for ``"density"`` / ``"density_mld"`` interpolation at one boundary.
+        coordinates for ``"density"`` / ``"density_mld"`` / ``"mld_mix"`` interpolation
+        at one boundary.
+        The third element is the per-record target MLD for ``"mld_mix"`` (else None).
 
         The BGC source is (almost always) a 12-month climatology, while the physics it
         has to sit on varies day by day and year by year. Placing the climatology on the
@@ -893,7 +922,8 @@ class BoundaryForcingSource:
             processed_fields[var_name] = apply_chunk_plan(cycled, plan)
 
         s_dim = next(d for d in temp_sigma.dims if d.startswith("s_"))
-        return build_bgc_vertical_coords(
+        target_depth = self.ds_depth_coords[f"layer_depth_rho_{direction}"]
+        source_coord, target_coord = build_bgc_vertical_coords(
             method,
             source_temp=processed_fields[temp_key],
             source_salt=processed_fields[salt_key],
@@ -901,9 +931,13 @@ class BoundaryForcingSource:
             source_depth_dim=bgc_depth_dim,
             target_temp=temp_sigma,
             target_salt=salt_sigma,
-            target_depth=self.ds_depth_coords[f"layer_depth_rho_{direction}"],
+            target_depth=target_depth,
             target_depth_dim=s_dim,
         )
+        mix_mld = None
+        if method == BgcInterpMethod.mld_mix:
+            mix_mld, _ = compute_target_mld(temp_sigma, salt_sigma, target_depth, s_dim)
+        return source_coord, target_coord, mix_mld
 
     def _process_bgc_constants(self, target_coords) -> xr.Dataset:
         """Build a BGC boundary dataset from a ``constants`` source.
@@ -1937,7 +1971,7 @@ class BoundaryForcing:
         with zero arguments. Required whenever ``bgc_sources`` is given.
     bgc_interpolation_method : str, optional
         Wrapper-level default vertical interpolation method for BGC tracers
-        (``"depth"``, ``"density"``, or ``"density_mld"``); see
+        (``"depth"``, ``"density"``, ``"density_mld"``, or ``"mld_mix"``); see
         :class:`BoundaryForcingSource` for the full description. Overridden
         per-source by that source's own ``bgc_interpolation_method`` entry.
 

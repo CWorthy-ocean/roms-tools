@@ -1653,6 +1653,93 @@ def test_bgc_bc_density_follows_the_physics_time_axis(tmp_path, use_dask):
     )
 
 
+def test_bgc_bc_mld_mix_homogenises_the_physics_mixed_layer(tmp_path, use_dask):
+    """``mld_mix`` puts the BGC on the physics time axis, records itself in the
+    output attributes, gives every target level at or above the physics mixed layer
+    depth of each record one value (the source mean over it), survives a YAML round
+    trip, and falls back to depth (recorded as such) without ``physics_forcing``.
+    """
+    from roms_tools.setup.utils import compute_target_mld
+
+    grid = Grid(
+        nx=3,
+        ny=3,
+        size_x=400,
+        size_y=400,
+        center_lon=-8,
+        center_lat=58,
+        rot=0,
+        N=12,
+        theta_s=5.0,
+        theta_b=2.0,
+        hc=250.0,
+    )
+    fname_phys = Path(download_test_data("GLORYS_NA_2012.nc"))
+    fname_bgc = _write_stratified_unified_source(tmp_path / "unified_stratified.nc")
+    physics_bc = BoundaryForcingSource(
+        grid=grid,
+        start_time=datetime(2012, 1, 1),
+        end_time=datetime(2012, 12, 31),
+        source={"path": fname_phys, "name": "GLORYS"},
+        type="physics",
+        apply_2d_horizontal_fill=False,
+        regrid_method="scipy",
+        use_dask=use_dask,
+    )
+    kwargs = dict(
+        grid=grid,
+        start_time=datetime(2012, 1, 1),
+        end_time=datetime(2012, 12, 31),
+        source={"path": fname_bgc, "name": "UNIFIED", "climatology": True},
+        type="bgc",
+        apply_2d_horizontal_fill=True,
+        use_dask=use_dask,
+    )
+    mix = BoundaryForcingSource(
+        physics_forcing=physics_bc, bgc_interpolation_method="mld_mix", **kwargs
+    )
+    assert mix.ds.attrs["bgc_interpolation_method"] == "mld_mix"
+    assert mix.ds.attrs["bgc_time_axis"] == "physics"
+    assert not any(str(v).startswith(("temp_", "salt_")) for v in mix.ds.data_vars)
+
+    n_mixed_columns = 0
+    for direction, on in mix.boundaries.items():
+        if not on:
+            continue
+        depth = mix.ds_depth_coords[f"layer_depth_rho_{direction}"]
+        mld, _ = compute_target_mld(
+            physics_bc.ds[f"temp_{direction}"],
+            physics_bc.ds[f"salt_{direction}"],
+            depth,
+            "s_rho",
+        )
+        no3 = mix.ds[f"NO3_{direction}"]
+        in_ml = (np.abs(depth) <= mld).transpose(*no3.dims).values
+        vals = no3.values
+        for idx in np.ndindex(vals.shape[0], vals.shape[2]):
+            sel = in_ml[idx[0], :, idx[1]]
+            col = vals[idx[0], :, idx[1]]
+            if sel.sum() >= 2 and np.isfinite(col[sel]).all():
+                n_mixed_columns += 1
+                np.testing.assert_allclose(col[sel], col[sel][0], rtol=1e-6)
+    assert n_mixed_columns > 0
+
+    filepath = tmp_path / "mld_mix_bc.yaml"
+    mix.to_yaml(filepath)
+    reloaded = BoundaryForcingSource.from_yaml(filepath, use_dask=use_dask)
+    assert reloaded.bgc_interpolation_method == "mld_mix"
+    assert reloaded.ds.attrs["bgc_interpolation_method"] == "mld_mix"
+    for direction, on in mix.boundaries.items():
+        if on:
+            xr.testing.assert_allclose(
+                reloaded.ds[f"NO3_{direction}"], mix.ds[f"NO3_{direction}"]
+            )
+
+    fallback = BoundaryForcingSource(bgc_interpolation_method="mld_mix", **kwargs)
+    assert fallback.ds.attrs["bgc_interpolation_method"] == "depth"
+    assert fallback.ds.attrs["bgc_time_axis"] == "source"
+
+
 def test_bgc_source_names_match_the_dataset_map():
     """Construction-time validation and load-time lookup must accept the same names.
 

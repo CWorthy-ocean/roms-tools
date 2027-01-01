@@ -670,11 +670,11 @@ def companions_derive_from_physics_ts(
     """True when any bgc companion will actually read the physics temperature/salinity.
 
     Two kinds do: an ``ESPER`` source (PyESPER's inputs *are* T/S) and a dataset source
-    whose *effective* interpolation is not ``"depth"`` -- ``"density"`` and
-    ``"density_mld"`` need sigma-0 from T/S. "Effective" is the point: a ``constants``
-    source never interpolates at all, and a dataset without its own T/S falls back to
-    depth (:func:`resolve_bgc_interp_method`), so neither reads the physics whatever
-    method the item asks for. ``has_source_ts`` answers that per source name (the
+    whose *effective* interpolation is not ``"depth"`` -- ``"density"``,
+    ``"density_mld"`` and ``"mld_mix"`` need sigma-0 from T/S. "Effective" is the
+    point: a ``constants`` source never interpolates at all, and a dataset without
+    its own T/S falls back to depth (:func:`resolve_bgc_interp_method`), so neither
+    reads the physics whatever method the item asks for. ``has_source_ts`` answers that per source name (the
     wrappers pass :func:`bgc_source_has_own_ts` over their dataset map).
     """
     for item in bgc_sources or ():
@@ -1543,6 +1543,9 @@ def _compute_density_coord(
 #   "density_mld" — linear interpolation in depth within two segments split at the
 #                   mixed layer depth (MLD), with the MLD matched between source and
 #                   target. Avoids the surface degeneracy of pure density space.
+#   "mld_mix"     — linear interpolation in depth, then the target mixed layer set to
+#                   the depth-mean of the source profile over it (keeps the column
+#                   inventory; nothing below the target MLD moves).
 # Mixed-layer-depth detection defaults (density-threshold criterion, de Boyer
 # Montégut et al. 2004): the MLD is the depth at which potential density first exceeds
 # the value at ``MLD_REFERENCE_DEPTH`` by ``MLD_DENSITY_THRESHOLD``.
@@ -1722,6 +1725,112 @@ def _compute_mld_warp(
     return d_warp.chunk({depth_dim: -1})
 
 
+def compute_target_mld(
+    target_temp: "xr.DataArray",
+    target_salt: "xr.DataArray",
+    target_depth: "xr.DataArray",
+    target_depth_dim: str,
+) -> "tuple[xr.DataArray, xr.DataArray]":
+    """Return the target mixed layer depth and water-column depth (deepest wet
+    level), both positive metres, from the target T/S on ``target_depth``.
+    """
+    target_sigma0 = compute_potential_density(target_temp, target_salt)
+    target_mld = compute_mld(target_sigma0, target_depth, target_depth_dim)
+    target_H = np.abs(target_depth).where(target_sigma0.notnull()).max(target_depth_dim)
+    return target_mld, target_H
+
+
+def _profile_mean_to_depth(
+    values: np.ndarray, depth: np.ndarray, mix_depth: np.ndarray
+) -> np.ndarray:
+    """Depth-mean of a piecewise-linear profile from the surface to ``mix_depth``.
+
+    ``values`` and ``depth`` have the vertical axis last (``depth`` positive,
+    increasing; it may be 1-D or broadcast against ``values``); ``mix_depth`` has the
+    leading (column) shape. The profile is the linear interpolant of ``values`` on
+    ``depth``, held constant above the shallowest and below the deepest finite level
+    (the edge clamp of the linear depth transform), and integrated with the trapezoid
+    rule on the source levels plus the partial segment ending at ``mix_depth``.
+    Columns with no finite value, or a NaN or non-positive ``mix_depth``, give NaN.
+    """
+    values = np.asarray(values, dtype=float)
+    mix_depth = np.asarray(mix_depth, dtype=float)
+    n = values.shape[-1]
+    shape = (*np.broadcast_shapes(values.shape[:-1], mix_depth.shape), n)
+    values = np.broadcast_to(values, shape)
+    depth = np.broadcast_to(np.abs(np.asarray(depth, dtype=float)), shape)
+    mix_depth = np.broadcast_to(mix_depth, shape[:-1])
+
+    # Edge-clamp NaNs (below the source floor, or above its first level): forward
+    # fill down the column, then backward fill up it.
+    finite = np.isfinite(values)
+    idx = np.where(finite, np.arange(n), 0)
+    np.maximum.accumulate(idx, axis=-1, out=idx)
+    filled = np.take_along_axis(values, idx, axis=-1)
+    first = np.argmax(finite, axis=-1)[..., None]
+    filled = np.where(
+        np.arange(n) < first, np.take_along_axis(values, first, axis=-1), filled
+    )
+
+    # Prepend the surface (z = 0) with the shallowest value.
+    z = np.concatenate([np.zeros((*depth.shape[:-1], 1)), depth], axis=-1)
+    c = np.concatenate([filled[..., :1], filled], axis=-1)
+    seg = 0.5 * (c[..., 1:] + c[..., :-1]) * np.diff(z, axis=-1)
+    cum = np.concatenate([np.zeros((*seg.shape[:-1], 1)), np.cumsum(seg, -1)], -1)
+
+    m = mix_depth[..., None]
+    k = np.clip((z <= m).sum(axis=-1, keepdims=True) - 1, 0, n)  # segment start
+    k1 = np.minimum(k + 1, n)
+    z0 = np.take_along_axis(z, k, -1)
+    z1 = np.take_along_axis(z, k1, -1)
+    c0 = np.take_along_axis(c, k, -1)
+    c1 = np.take_along_axis(c, k1, -1)
+    frac = np.where(z1 > z0, (m - z0) / np.where(z1 > z0, z1 - z0, 1.0), 0.0)
+    c_m = c0 + np.clip(frac, 0.0, 1.0) * (c1 - c0)  # constant beyond the floor
+    integral = np.take_along_axis(cum, k, -1) + (m - z0) * 0.5 * (c0 + c_m)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mean = (integral / m)[..., 0]
+    bad = ~finite.any(axis=-1) | ~np.isfinite(mix_depth) | (mix_depth <= 0)
+    return np.where(bad, np.nan, mean)
+
+
+def mix_down_mixed_layer(
+    regridded: "xr.DataArray",
+    source: "xr.DataArray",
+    source_depth: "xr.DataArray",
+    source_depth_dim: str,
+    target_depth: "xr.DataArray",
+    target_depth_dim: str,
+    target_mld: "xr.DataArray",
+) -> "xr.DataArray":
+    """Homogenise the target mixed layer of a depth-interpolated tracer (``mld_mix``).
+
+    Target points at or above the target MLD get the depth-mean of the source profile
+    over ``[0, MLD_tgt]`` (:func:`_profile_mean_to_depth`); points below keep the
+    plain depth-interpolated value ``regridded``. The column inventory over
+    ``[0, MLD_tgt]`` is that of the source profile, so where the target mixed layer is
+    deeper than the source's it carries the mean of the water it entrained, and where
+    it is shallower the profile is unchanged apart from homogenising the (already
+    nearly uniform) upper part. Columns with a NaN MLD keep plain depth
+    interpolation. A target mixed layer that reaches the bottom (``compute_mld``
+    returns the deepest level) homogenises the whole column. The result has a step
+    at the target MLD where the source profile changes across it.
+    """
+    mean = xr.apply_ufunc(
+        _profile_mean_to_depth,
+        source,
+        np.abs(source_depth),
+        target_mld,
+        input_core_dims=[[source_depth_dim], [source_depth_dim], []],
+        output_core_dims=[[]],
+        dask="parallelized",
+        output_dtypes=[float],
+    )
+    in_ml = (np.abs(target_depth) <= target_mld) & mean.notnull()
+    out = xr.where(in_ml, mean, regridded)
+    return out.transpose(*regridded.dims, ...).assign_attrs(regridded.attrs)
+
+
 def build_bgc_vertical_coords(
     method: str,
     *,
@@ -1740,7 +1849,9 @@ def build_bgc_vertical_coords(
     For ``"density"`` both coordinates are potential-density coordinates (the depth
     arguments are unused). For ``"density_mld"`` the source is a warped depth that
     aligns the source MLD with the target MLD and the target is its real depth, so the
-    transform interpolates linearly in depth within the two MLD segments.
+    transform interpolates linearly in depth within the two MLD segments. For
+    ``"mld_mix"`` both are plain depths; the caller then applies
+    :func:`mix_down_mixed_layer` with the target MLD from :func:`compute_target_mld`.
     """
     if method == BgcInterpMethod.density:
         return (
@@ -1748,10 +1859,8 @@ def build_bgc_vertical_coords(
             _compute_density_coord(target_temp, target_salt, target_depth_dim),
         )
     if method == BgcInterpMethod.density_mld:
-        target_sigma0 = compute_potential_density(target_temp, target_salt)
-        target_mld = compute_mld(target_sigma0, target_depth, target_depth_dim)
-        target_H = (
-            np.abs(target_depth).where(target_sigma0.notnull()).max(target_depth_dim)
+        target_mld, target_H = compute_target_mld(
+            target_temp, target_salt, target_depth, target_depth_dim
         )
         source_coord = _compute_mld_warp(
             source_temp,
@@ -1763,6 +1872,11 @@ def build_bgc_vertical_coords(
         )
         target_coord = np.abs(target_depth).chunk({target_depth_dim: -1})
         return source_coord, target_coord
+    if method == BgcInterpMethod.mld_mix:
+        return (
+            np.abs(source_depth).chunk({source_depth_dim: -1}),
+            np.abs(target_depth).chunk({target_depth_dim: -1}),
+        )
     raise ValueError(
         f"Unknown BGC interpolation method {method!r}; "
         f"expected one of {BGC_INTERPOLATION_METHODS}."

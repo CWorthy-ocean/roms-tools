@@ -1408,8 +1408,10 @@ def test_ic_density_vs_depth_interpolation(use_dask):
         )
 
 
-def test_ic_density_mld_with_physics_forcing_matches_combined(use_dask):
-    """A `physics_forcing`-driven, BGC-only IC object using density_mld interpolation
+@pytest.mark.parametrize("method", ["density_mld", "mld_mix"])
+def test_ic_density_mld_with_physics_forcing_matches_combined(use_dask, method):
+    """A `physics_forcing`-driven, BGC-only IC object using density_mld or mld_mix
+    interpolation
     must match the old combined (redundant-regrid) path to float32 precision, and
     must carry none of the physics variables in its own dataset.
 
@@ -1426,7 +1428,7 @@ def test_ic_density_mld_with_physics_forcing_matches_combined(use_dask):
         ini_time=datetime(2021, 6, 29),
         source={"path": fname, "name": "GLORYS"},
         bgc_source={"path": fname_bgc, "name": "UNIFIED", "climatology": True},
-        bgc_interpolation_method="density_mld",
+        bgc_interpolation_method=method,
         bgc_model=BGCMarbl,
         use_dask=use_dask,
     )
@@ -1445,7 +1447,7 @@ def test_ic_density_mld_with_physics_forcing_matches_combined(use_dask):
         ini_time=datetime(2021, 6, 29),
         type="bgc",
         source={"path": fname_bgc, "name": "UNIFIED", "climatology": True},
-        bgc_interpolation_method="density_mld",
+        bgc_interpolation_method=method,
         physics_forcing=phys,
         use_dask=use_dask,
     )
@@ -1462,6 +1464,77 @@ def test_ic_density_mld_with_physics_forcing_matches_combined(use_dask):
             xr.testing.assert_allclose(
                 split.ds[var], combined.ds[var], rtol=1e-3, atol=1e-3
             )
+
+
+def test_ic_mld_mix_homogenises_the_physics_mixed_layer(tmp_path, use_dask):
+    """``mld_mix`` gives every level at or above the physics mixed layer depth one
+    value per column (the source mean over it), leaves deeper levels at the depth-
+    interpolated value, and survives a YAML round trip.
+    """
+    from roms_tools.setup.utils import compute_target_mld
+
+    grid = Grid(
+        nx=2,
+        ny=2,
+        size_x=500,
+        size_y=1000,
+        center_lon=0,
+        center_lat=55,
+        rot=10,
+        N=12,
+        theta_s=5.0,
+        theta_b=2.0,
+        hc=250.0,
+    )
+    fname = Path(download_test_data("GLORYS_coarse_test_data.nc"))
+    # Stratified UNIFIED-format source (the pooch file has only 0 and 5 m levels).
+    src_name = Path(download_test_data("coarsened_UNIFIED_bgc_dataset_v2_1.nc"))
+    with xr.open_dataset(src_name) as src:
+        src = src.load()
+    depth = np.array([0.0, 10, 20, 30, 50, 100, 200, 300, 500, 1000, 5000])
+    bgc = src.isel(depth=0, drop=True)
+    for name in [v for v in src.data_vars if "depth" in src[v].dims]:
+        bgc[name] = bgc[name].expand_dims(depth=depth, axis=1)
+    profile = 1 - np.exp(-(bgc["depth"] - 30.0).clip(min=0) / 300.0)
+    bgc["temp_WOA"] = bgc["temp_WOA"] - 8.0 * profile
+    bgc["NO3"] = bgc["NO3"] + 20.0 * profile
+    fname_bgc = tmp_path / "unified_stratified.nc"
+    bgc.to_netcdf(fname_bgc)
+
+    kwargs = dict(
+        grid=grid,
+        ini_time=datetime(2021, 6, 29),
+        source={"path": fname, "name": "GLORYS"},
+        bgc_source={"path": fname_bgc, "name": "UNIFIED", "climatology": True},
+        bgc_model=BGCMarbl,
+        use_dask=use_dask,
+    )
+    mix = InitialConditions(**kwargs, bgc_interpolation_method="mld_mix")
+    plain = InitialConditions(**kwargs, bgc_interpolation_method="depth")
+    layer_depth = mix.physics.ds_depth_coords["layer_depth_rho"]
+    mld, _ = compute_target_mld(
+        mix.ds["temp"].squeeze(drop=True),
+        mix.ds["salt"].squeeze(drop=True),
+        layer_depth,
+        "s_rho",
+    )
+    in_ml = (np.abs(layer_depth) <= mld).transpose("s_rho", ...).values
+    a = mix.ds["NO3"].squeeze(drop=True).transpose("s_rho", ...).values
+    b = plain.ds["NO3"].squeeze(drop=True).transpose("s_rho", ...).values
+    n_mixed = 0
+    for j, i in np.ndindex(a.shape[1], a.shape[2]):
+        sel = in_ml[:, j, i]
+        if np.isfinite(a[:, j, i]).all() and sel.sum() >= 2:
+            n_mixed += 1
+            np.testing.assert_allclose(a[sel, j, i], a[sel, j, i][0], rtol=1e-6)
+        np.testing.assert_allclose(a[~sel, j, i], b[~sel, j, i], rtol=1e-5)
+    assert n_mixed > 0
+
+    filepath = tmp_path / "mld_mix_ic.yaml"
+    mix.to_yaml(filepath)
+    reloaded = InitialConditions.from_yaml(filepath, use_dask=use_dask)
+    assert reloaded.bgc_interpolation_method == "mld_mix"
+    xr.testing.assert_allclose(reloaded.ds["NO3"], mix.ds["NO3"])
 
 
 def test_ic_bgc_use_vars_subset_does_not_leak_into_validate(use_dask):

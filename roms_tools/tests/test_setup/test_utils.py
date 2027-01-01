@@ -12,6 +12,7 @@ from roms_tools.setup.utils import (
     _compute_density_coord,
     _compute_mld_warp,
     _infer_valid_boundaries_from_mask,
+    _profile_mean_to_depth,
     build_bgc_vertical_coords,
     build_kdtree_from_latlon,
     calendar_midmonth_dates,
@@ -28,6 +29,7 @@ from roms_tools.setup.utils import (
     in_situ_temperature,
     interpolate_dynamic_bgc_by_calendar_year,
     materialize_before_check,
+    mix_down_mixed_layer,
     month_to_time_index,
     nan_check,
     nan_check_batch,
@@ -889,6 +891,88 @@ def test_build_bgc_vertical_coords_invalid_method():
             target_depth=da,
             target_depth_dim="dep",
         )
+
+
+# WOA-like source levels to 5000 m.
+_WOA_LIKE_DEPTH = np.concatenate(
+    [
+        np.arange(0.0, 100.0, 5.0),
+        np.arange(100.0, 500.0, 25.0),
+        np.arange(500.0, 2000.0, 50.0),
+        np.arange(2000.0, 5001.0, 100.0),
+    ]
+)
+
+
+def test_profile_mean_to_depth_exact_for_linear_profile():
+    """The trapezoid mean is exact for a piecewise-linear profile, clamps above the
+    first level and below the last, and returns NaN for a NaN or zero depth.
+    """
+    z = np.array([10.0, 50.0, 100.0, 400.0])
+    c = 2.0 + 0.1 * z  # linear; held at c[0] = 3 over [0, 10] m
+    got = _profile_mean_to_depth(c, z, np.array([5.0, 75.0, 400.0, 600.0, np.nan, 0.0]))
+
+    # [0, 10] constant 3; [10, m] linear from 3 to 2 + 0.1 m
+    def exact(m):
+        if m <= 10:
+            return 3.0
+        mm = min(m, 400.0)
+        integral = 30.0 + (mm - 10.0) * (3.0 + 2.0 + 0.1 * mm) / 2
+        return (integral + max(m - 400.0, 0.0) * 42.0) / m
+
+    np.testing.assert_allclose(got[:4], [exact(m) for m in (5, 75, 400, 600)])
+    assert np.isnan(got[4]) and np.isnan(got[5])
+
+
+def test_mix_down_conserves_inventory_and_falls_back():
+    """mld_mix homogenises the target mixed layer to the source mean, keeping the
+    column inventory of the depth-interpolated source on a fine target grid, leaves
+    points below the MLD at their depth-interpolated value, and keeps plain depth
+    interpolation where the MLD is NaN.
+    """
+    from roms_tools.regrid import VerticalRegrid
+
+    zs = _WOA_LIKE_DEPTH[1:]  # source levels from 5 m
+    c = 300.0 - 0.08 * zs + 40.0 * np.exp(-zs / 200.0)
+    src = xr.DataArray(np.vstack([c, c]), dims=["col", "dep"], coords={"dep": zs})
+    zw = np.linspace(0.0, 2000.0, 801)  # fine target interfaces, 2.5 m layers
+    zr = xr.DataArray(0.5 * (zw[1:] + zw[:-1]), dims=["s_rho"])
+    vr = VerticalRegrid(src.to_dataset(name="c"), source_dim="dep")
+    plain = vr.apply(
+        src, source_depth_coords=src["dep"], target_depth_coords=zr
+    ).transpose("col", "s_rho")
+    mld = xr.DataArray([700.0, np.nan], dims=["col"])
+    mixed = mix_down_mixed_layer(plain, src, src["dep"], "dep", zr, "s_rho", mld)
+
+    in_ml = zr.values <= 700.0
+    dz = np.diff(zw)
+    inv_plain = (plain.values[0] * dz)[in_ml].sum()
+    inv_mixed = (mixed.values[0] * dz)[in_ml].sum()
+    assert inv_mixed == pytest.approx(inv_plain, rel=1e-4)
+    assert np.ptp(mixed.values[0][in_ml]) == 0.0
+    np.testing.assert_array_equal(mixed.values[0][~in_ml], plain.values[0][~in_ml])
+    np.testing.assert_array_equal(mixed.values[1], plain.values[1])  # NaN MLD
+
+
+def test_mix_down_mixed_layer_to_bottom_homogenises_column():
+    """A target mixed layer reaching the bottom homogenises the whole column."""
+    zs = np.array([5.0, 50.0, 200.0, 1000.0])
+    src = xr.DataArray([4.0, 3.0, 2.0, 1.0], dims=["dep"])
+    zr = xr.DataArray([10.0, 100.0, 300.0], dims=["s_rho"])
+    plain = xr.DataArray([3.9, 2.7, 1.9], dims=["s_rho"])
+    mixed = mix_down_mixed_layer(
+        plain,
+        src,
+        xr.DataArray(zs, dims=["dep"]),
+        "dep",
+        zr,
+        "s_rho",
+        xr.DataArray(300.0),
+    )
+    assert np.ptp(mixed.values) == 0.0
+    assert float(mixed[0]) == pytest.approx(
+        float(_profile_mean_to_depth(src.values, zs, np.array(300.0)))
+    )
 
 
 def test_nan_flag_and_nan_check():

@@ -126,8 +126,8 @@ def woa_data(woa_dir):
 def woa_dir_annual_nan_at_600m(tmp_path_factory):
     """A WOA tree where the annual temperature file is deliberately NaN at 600 m.
 
-    600 m is deep within the pure-monthly region for T/S (monthly T/S extends to
-    1500 m; the annual_blend taper only starts at 1400 m), so ``weight`` there is
+    600 m is deep within the pure-monthly region for T/S when the blend is at the deepest
+    monthly level (``deep_blend_depth=None``, taper from 1400 m), so ``weight`` there is
     exactly 1. Before the ``annual.fillna(extended)`` fix, ``NaN * 0.0`` still
     poisons the blend with NaN even at weight 1 -- exercising that fix requires a
     NaN strictly outside the taper band, not one inside it.
@@ -155,6 +155,7 @@ def test_annual_nan_does_not_poison_a_valid_monthly_value(woa_dir_annual_nan_at_
         filename=woa_dir_annual_nan_at_600m,
         use_dask=True,
         deep_fill="annual_blend",
+        deep_blend_depth=None,
         apply_post_processing=False,
     )
     depth_index = int(np.argmin(np.abs(data.ds.depth.values - 600.0)))
@@ -251,14 +252,24 @@ def test_temperature_and_salinity_are_left_unconverted(woa_data):
     assert got == pytest.approx(expected_profile("t", 1, 1)[0], rel=1e-5)
 
 
+@pytest.mark.parametrize(
+    "options, center",
+    [
+        ({}, 500.0),
+        ({"deep_blend_depth": 700.0}, 700.0),
+        ({"deep_blend_depth": None}, None),
+        ({"deep_blend_depth": 4000.0}, None),
+    ],
+    ids=["default_500m", "700m", "deepest_monthly", "capped_at_deepest_monthly"],
+)
 @pytest.mark.parametrize("code", ["t_an", "n_an"], ids=["ts_1500m", "nutrient_800m"])
 def test_annual_blend_is_pure_monthly_above_and_pure_annual_below_the_band(
-    woa_dir, code
+    woa_dir, code, options, center
 ):
-    """The taper band is centred on each variable's own deepest monthly level.
+    """The taper band is centered on ``deep_blend_depth``, 500 m by default.
 
-    With the default 100 m half-width that is 700-900 m for the nutrients and
-    1400-1600 m for oxygen and T/S -- the band is not a fixed depth range.
+    With ``None`` or a depth below the monthly data, it is centered on the variable's own
+    deepest monthly level: 800 m for the nutrients and 1500 m for oxygen and T/S.
     """
     # T/S are never unit-converted, so t_an can be compared against the raw fixture
     # profile directly. For the nutrient case, skip post-processing so the umol/kg ->
@@ -268,11 +279,12 @@ def test_annual_blend_is_pure_monthly_above_and_pure_annual_below_the_band(
         use_dask=True,
         deep_fill="annual_blend",
         apply_post_processing=(code == "t_an"),
+        **options,
     )
     z = data.ds.depth.values
     profile = data.ds[code].isel(time=0, **OCEAN_POINT).values
     letter = code[0]
-    seam = MONTHLY_BOTTOM[letter]
+    seam = center or MONTHLY_BOTTOM[letter]
 
     nlev = MONTHLY_LEVELS[letter]
     monthly = expected_profile(letter, 1, nlev)
@@ -339,6 +351,7 @@ def test_missing_optional_ts_warns_and_leaves_the_tracers_usable(tmp_path, caplo
     ("kwargs", "match"),
     [
         ({"deep_fill": "bogus"}, "must be 'ffill' or 'annual_blend'"),
+        ({"deep_blend_depth": 0}, "must be positive or None"),
         ({"deep_blend_halfwidth": 0}, "must be positive"),
     ],
 )
@@ -454,7 +467,7 @@ def test_annual_blend_leaves_nan_below_the_seafloor_of_both_fields(
     (it used to hold a copy of the monthly deepest value); every cell where either has
     data keeps the value the old formula gave it.
     """
-    data = _load_columns(woa_dir_columns, use_dask)
+    data = _load_columns(woa_dir_columns, use_dask, deep_blend_depth=None)
     got = _in_order(data.ds[f"{code}_an"])
     z = data.ds["depth"].values
     old, has_data = _old_annual_blend(woa_dir_columns, code)

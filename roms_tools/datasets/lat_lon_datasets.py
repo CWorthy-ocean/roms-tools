@@ -1905,6 +1905,11 @@ class WOABGCDataset(WOADataset):
     (5500 m, 102 levels). Since the shallow axes are exact leading slices of the
     annual axis, each variable is extended to the full 102-level grid according to
     ``deep_fill``.
+
+    **Noise at depth.** The monthly fields rest on few measurements below a few
+    hundred meters, often none or one per box and month, so their profiles zigzag from
+    level to level and jump from month to month. The default therefore changes to the
+    annual field around ``deep_blend_depth``, well above the deepest monthly level.
     """
 
     # Follow the files' own chunking rather than the generic lateral 50. This class
@@ -1966,14 +1971,19 @@ class WOABGCDataset(WOADataset):
     #: Over-years averaging token for T/S. The nutrients have only ``"all"``.
     ts_decade: str = "decav"
     #: How to extend the shallow monthly fields to full depth: ``"annual_blend"``
-    #: splices the full-depth annual climatology underneath with a linear taper
-    #: across the seam; ``"ffill"`` persists the deepest monthly value downward. In
+    #: changes to the full-depth annual climatology with a linear taper around
+    #: ``deep_blend_depth``; ``"ffill"`` persists the deepest monthly value downward. In
     #: both modes, cells below the seafloor are left to
     #: :meth:`extrapolate_deepest_to_bottom`.
     deep_fill: str = "annual_blend"
-    #: Half-width, in metres, of the ``"annual_blend"`` taper band, centred on each
-    #: variable's own deepest monthly level. The default gives 700-900 m for the
-    #: nutrients and 1400-1600 m for oxygen and T/S.
+    #: Depth, in metres, where ``"annual_blend"`` changes from the monthly to the
+    #: annual field; the center of the taper band. It applies to every variable, so that
+    #: the tracers and the T/S used for their units and density stay consistent.
+    #: ``None`` uses each variable's own deepest monthly level (800 m for the nutrients,
+    #: 1500 m for oxygen and T/S), which is also the limit for larger values.
+    deep_blend_depth: float | None = 500.0
+    #: Half-width, in metres, of the ``"annual_blend"`` taper band. The defaults blend
+    #: over 400-600 m.
     deep_blend_halfwidth: float = 100.0
 
     def __post_init__(self) -> None:
@@ -1981,6 +1991,11 @@ class WOABGCDataset(WOADataset):
             raise ValueError(
                 f"`deep_fill` must be 'ffill' or 'annual_blend', got "
                 f"{self.deep_fill!r}."
+            )
+        if self.deep_blend_depth is not None and self.deep_blend_depth <= 0:
+            raise ValueError(
+                f"`deep_blend_depth` must be positive or None, got "
+                f"{self.deep_blend_depth!r}."
             )
         if self.deep_blend_halfwidth <= 0:
             raise ValueError(
@@ -2139,7 +2154,6 @@ class WOABGCDataset(WOADataset):
         annual = xr.open_dataset(annual_path, **open_kwargs)[file_var]
         annual = annual.isel(time=0, drop=True)
 
-        seam = float(monthly["depth"].max())
         # The shallow axis is an exact leading slice of the annual axis, so a plain
         # reindex places the monthly values on the full grid without interpolating.
         monthly_on_annual_axis = monthly.reindex(depth=annual["depth"])
@@ -2154,13 +2168,16 @@ class WOABGCDataset(WOADataset):
             return extended.where(has_data)
 
         depth = annual["depth"]
-        low = seam - self.deep_blend_halfwidth
-        high = seam + self.deep_blend_halfwidth
+        center = float(monthly["depth"].max())
+        if self.deep_blend_depth is not None:
+            center = min(center, self.deep_blend_depth)
+        low = center - self.deep_blend_halfwidth
+        high = center + self.deep_blend_halfwidth
         # 1 above the band (pure monthly), 0 below it (pure annual), linear between.
         weight = ((high - depth) / (high - low)).clip(0.0, 1.0)
         # NaN in either field would otherwise poison the blend even where its own
         # weight is 0: `NaN * 0.0` is NaN, not 0, so a NaN annual value corrupts
-        # the result in the pure-monthly region above the seam, and a NaN
+        # the result in the pure-monthly region above the band, and a NaN
         # ``extended`` value (e.g. an all-NaN monthly column) corrupts the result
         # in the pure-annual region below it. Filling each field with the other
         # first guarantees a valid weighted value wherever at least one of them

@@ -70,7 +70,7 @@ _CLIMATOLOGY_ONLY_BGC: frozenset[str] = frozenset({"WOA"})
 # Extra source-dict keys forwarded to the dataset constructor, per source name.
 # Keys the caller omitted are not passed, so the dataclass defaults apply.
 _BGC_SOURCE_EXTRA_KWARGS: dict[str, tuple[str, ...]] = {
-    "WOA": ("deep_fill", "deep_blend_halfwidth", "ts_decade"),
+    "WOA": ("deep_fill", "deep_blend_depth", "deep_blend_halfwidth", "ts_decade"),
 }
 
 

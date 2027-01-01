@@ -326,12 +326,17 @@ variable is extended onto the full grid without vertical interpolation, controll
 ``deep_fill`` in the source dictionary:
 
 ``"annual_blend"`` (default)
-    Splices the full-depth annual climatology underneath the monthly data, with a linear
-    taper across the seam. The taper is centred on the deepest monthly level and extends
-    ``deep_blend_halfwidth`` (default 100 m) on either side of it -- 700-900 m for the
-    nutrients and 1400-1600 m for oxygen and T/S -- so monthly values within that band
-    above the seam are blended toward the annual climatology. Above the band the field is
-    purely monthly; below it, purely annual.
+    Changes from the monthly fields to the full-depth annual climatology with a linear
+    taper, centered on ``deep_blend_depth`` (default 500 m) and reaching
+    ``deep_blend_halfwidth`` (default 100 m) to either side. Above the band the field is
+    purely monthly; below it, purely annual. The same depth applies to all variables.
+
+    The monthly fields go deeper than 500 m, but they rest on few measurements there, so
+    their profiles zigzag from level to level and jump from month to month. Use a larger
+    ``deep_blend_depth`` where the seasonal cycle reaches deeper, as in regions of deep
+    convection. ``deep_blend_depth=None`` blends at the deepest monthly level of each
+    variable (800 m for the nutrients and 1500 m for oxygen and T/S), as ROMS-Tools did
+    up to version 5.6.0.
 
 ``"ffill"``
     Persists the deepest monthly value to the seafloor. Simpler, and it avoids
